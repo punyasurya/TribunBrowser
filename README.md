@@ -8,7 +8,7 @@ Aplikasi Android untuk mengunduh video dari link serverhoss.com.
 
 File tersimpan di `Download/` (video tunggal) atau `Download/<nama folder>/` (video dari folder).
 
-APK siap pasang ada di halaman [Releases](https://github.com/punyasurya/TribunBrowser/releases) (ditandatangani dengan debug key, Android 7.0+).
+APK siap pasang: [`build/VideoDownloader.apk`](build/VideoDownloader.apk) (ditandatangani dengan debug key, Android 7.0+).
 
 ## Build
 
