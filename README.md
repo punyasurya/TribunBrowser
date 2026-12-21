@@ -10,7 +10,7 @@ Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.2).
 
 File tersimpan di `Download/` (video tunggal) atau `Download/<nama folder>/` (video dari folder).
 
-APK siap pasang: [`build/VideoDownloader.apk`](build/VideoDownloader.apk) (ditandatangani dengan debug key, Android 7.0+).
+APK siap pasang ada di halaman [Releases](https://github.com/punyasurya/TribunBrowser/releases) (Android 7.0+).
 
 ## Build
 
@@ -28,3 +28,15 @@ halaman video → `src` iframe player (atribut atau variabel JS yang dipasang ke
 Jenis link ditentukan dari isi halaman: halaman folder berisi daftar link `/d/…`, halaman video punya player. `/d/` atau `/f/` di link hanya dipakai sebagai petunjuk cadangan.
 Setiap permintaan mengirim halaman sebelumnya sebagai `Referer`; CDN menolak permintaan tanpa `Referer`, jadi download dikirim lewat DownloadManager dengan header `Referer` dan `User-Agent`.
 Subfolder `/f/…` dan halaman `?page=N` di folder juga ikut dibaca.
+
+## Rilis APK otomatis
+
+Setiap tag `v*` yang di-push (contoh `v1.3`) akan di-build oleh GitHub Actions
+(`.github/workflows/release.yml`), lalu APK-nya diunggah ke GitHub Release dengan tag itu.
+Bisa juga dijalankan manual lewat tab **Actions → Release APK → Run workflow**.
+
+Kalau secret `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD` dan `KEY_ALIAS` diisi di
+Settings → Secrets and variables → Actions, APK ditandatangani dengan keystore itu.
+Kalau belum diisi, APK ditandatangani dengan debug key milik runner. Akibatnya,
+saat update kamu harus menghapus versi lama dulu sebelum memasang versi baru.
+

@@ -1,7 +1,7 @@
 /.gradle/
 /app/build/
-/build/*
-!/build/VideoDownloader.apk
+/build/
+*.apk
 local.properties
 .idea/
 *.iml
