@@ -4,7 +4,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -31,7 +38,6 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Link
-import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -67,7 +73,7 @@ import androidx.compose.ui.unit.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit) {
+fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit, onPlay: (PlayRequest) -> Unit) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val folder = vm.folder
     val selectedCount = vm.rows.count { !it.item.isFolder && it.selected && !it.locked }
@@ -128,7 +134,14 @@ fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit) {
             item(key = "status") { StatusCard(vm) }
 
             vm.single?.let { s ->
-                item(key = "single") { SingleCard(s, onOpenDownloads) }
+                item(key = "single") {
+                    SingleCard(
+                        s = s,
+                        onPlay = { vm.playSingle(onPlay) },
+                        onDownload = { vm.downloadSingle() },
+                        onOpenDownloads = onOpenDownloads,
+                    )
+                }
             }
 
             if (folder != null) {
@@ -148,7 +161,12 @@ fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit) {
                     if (row.item.isFolder) {
                         SubfolderRow(row, enabled = !vm.busy) { vm.openSubfolder(row.item) }
                     } else {
-                        VideoRow(row) { vm.toggle(row) }
+                        VideoRow(
+                            row = row,
+                            referer = folder.url,
+                            onToggle = { vm.toggle(row) },
+                            onPlay = { vm.play(row, onPlay) },
+                        )
                     }
                 }
             }
@@ -237,13 +255,27 @@ private fun StatusCard(vm: DownloaderViewModel) {
 }
 
 @Composable
-private fun SingleCard(s: SingleVideo, onOpenDownloads: () -> Unit) {
+private fun SingleCard(
+    s: SingleVideo,
+    onPlay: () -> Unit,
+    onDownload: () -> Unit,
+    onOpenDownloads: () -> Unit,
+) {
     val t = s.transfer
     ElevatedCard(shape = MaterialTheme.shapes.extraLarge) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(MaterialTheme.shapes.extraLarge)
+                .clickable(onClick = onPlay),
+            contentAlignment = Alignment.Center,
+        ) {
+            Thumbnail(s.video.thumb, s.pageUrl, Modifier.fillMaxSize())
+            PlayBadge(size = 64)
+        }
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.Movie, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(12.dp))
                 Text(
                     s.fileName,
                     style = MaterialTheme.typography.titleMedium,
@@ -251,19 +283,52 @@ private fun SingleCard(s: SingleVideo, onOpenDownloads: () -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                StateIcon(t.state)
+                if (t != null) StateIcon(t.state)
+            }
+            if (t != null) {
+                Spacer(Modifier.height(12.dp))
+                TransferProgress(t)
             }
             Spacer(Modifier.height(12.dp))
-            TransferProgress(t)
-            if (t.state == DlState.DONE) {
-                Spacer(Modifier.height(12.dp))
-                FilledTonalButton(onClick = onOpenDownloads) {
-                    Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onPlay, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Buka folder Download")
+                    Text("Tonton")
+                }
+                when (t?.state) {
+                    null, DlState.FAILED -> FilledTonalButton(onClick = onDownload, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (t == null) "Download" else "Coba lagi")
+                    }
+                    DlState.DONE -> FilledTonalButton(onClick = onOpenDownloads, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Folder")
+                    }
+                    else -> {}
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PlayBadge(size: Int) {
+    Box(
+        Modifier
+            .size(size.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Outlined.PlayArrow,
+            contentDescription = "Tonton",
+            tint = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.size((size * 0.6f).dp),
+        )
     }
 }
 
@@ -331,34 +396,56 @@ private fun SubfolderRow(row: FolderRow, enabled: Boolean, onOpen: () -> Unit) {
 }
 
 @Composable
-private fun VideoRow(row: FolderRow, onToggle: () -> Unit) {
+private fun VideoRow(row: FolderRow, referer: String, onToggle: () -> Unit, onPlay: () -> Unit) {
     val t = row.transfer
-    val supporting: (@Composable () -> Unit)? = if (t != null) {
-        { Column { Spacer(Modifier.height(4.dp)); TransferProgress(t) } }
-    } else null
-    val trailing: (@Composable () -> Unit)? = if (t != null) {
-        { StateIcon(t.state) }
-    } else null
     val container = if (row.selected) MaterialTheme.colorScheme.secondaryContainer
     else MaterialTheme.colorScheme.surfaceContainer
     Card(
         colors = CardDefaults.cardColors(containerColor = container),
         shape = MaterialTheme.shapes.large,
+        modifier = Modifier.clickable(enabled = !row.locked, onClick = onToggle),
     ) {
-        ListItem(
-            modifier = Modifier.clickable(enabled = !row.locked, onClick = onToggle),
-            colors = ListItemDefaults.colors(containerColor = container),
-            leadingContent = {
-                Checkbox(
-                    checked = row.selected || t?.state == DlState.DONE,
-                    onCheckedChange = { onToggle() },
-                    enabled = !row.locked && t?.state != DlState.DONE,
+        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .width(128.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(MaterialTheme.shapes.medium)
+                    .clickable(onClick = onPlay),
+                contentAlignment = Alignment.Center,
+            ) {
+                Thumbnail(row.item.thumb, referer, Modifier.fillMaxSize())
+                if (row.preparing) {
+                    CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 3.dp)
+                } else {
+                    PlayBadge(size = 36)
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    row.item.name,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            },
-            headlineContent = { Text(row.item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-            supportingContent = supporting,
-            trailingContent = trailing,
-        )
+                if (t != null) {
+                    Spacer(Modifier.height(6.dp))
+                    TransferProgress(t)
+                }
+            }
+            val st = t?.state
+            if (st != null && (st == DlState.DONE || st == DlState.FAILED)) {
+                Spacer(Modifier.width(8.dp))
+                StateIcon(st)
+            } else {
+                Checkbox(
+                    checked = row.selected,
+                    onCheckedChange = { onToggle() },
+                    enabled = !row.locked,
+                )
+            }
+        }
     }
 }
 

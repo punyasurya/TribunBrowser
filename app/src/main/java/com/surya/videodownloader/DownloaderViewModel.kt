@@ -29,12 +29,14 @@ class Transfer {
     var downloadId by mutableLongStateOf(-1L)
 }
 
-class SingleVideo(val fileName: String) {
-    val transfer = Transfer()
+class SingleVideo(val video: Resolver.Video, val pageUrl: String) {
+    val fileName: String get() = video.fileName
+    var transfer by mutableStateOf<Transfer?>(null)
 }
 
 class FolderRow(val item: Resolver.Item) {
     var selected by mutableStateOf(false)
+    var preparing by mutableStateOf(false)
     var transfer by mutableStateOf<Transfer?>(null)
     val locked: Boolean
         get() = transfer?.state.let { it != null && it != DlState.FAILED && it != DlState.DONE }
@@ -117,18 +119,71 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val video = withContext(Dispatchers.IO) { Resolver.resolve(link) }
-                val s = SingleVideo(video.fileName)
-                s.transfer.downloadId = enqueue(video, null)
-                s.transfer.state = DlState.QUEUED
-                single = s
-                info("Disimpan ke Download/${video.fileName}")
-                ensurePolling()
+                single = SingleVideo(video, link)
+                info("Video ditemukan. Tonton langsung atau download.")
             } catch (e: Exception) {
                 error("Gagal: ${e.message ?: e.javaClass.simpleName}")
             } finally {
                 busy = false
             }
         }
+    }
+
+    fun downloadSingle() {
+        val s = single ?: return
+        val current = s.transfer
+        if (current != null && current.state != DlState.FAILED) return
+        viewModelScope.launch {
+            try {
+                // Link CDN punya token yang kedaluwarsa; ambil ulang kalau unduhan sebelumnya gagal.
+                val video = if (current == null) s.video
+                else withContext(Dispatchers.IO) { Resolver.resolve(s.pageUrl, nameHint = s.fileName) }
+                val t = Transfer()
+                t.downloadId = enqueue(video, null)
+                t.state = DlState.QUEUED
+                s.transfer = t
+                info("Disimpan ke Download/${video.fileName}")
+                ensurePolling()
+            } catch (e: Exception) {
+                error("Gagal memulai download: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    fun playSingle(onReady: (PlayRequest) -> Unit) {
+        val s = single ?: return
+        localUri(s.transfer)?.let {
+            onReady(PlayRequest(it, null, s.fileName))
+            return
+        }
+        onReady(PlayRequest(s.video.url, s.video.referer, s.fileName))
+    }
+
+    // ------------------------------------------------------------ pemutar
+
+    fun play(row: FolderRow, onReady: (PlayRequest) -> Unit) {
+        localUri(row.transfer)?.let {
+            onReady(PlayRequest(it, null, row.item.name))
+            return
+        }
+        if (row.preparing) return
+        row.preparing = true
+        viewModelScope.launch {
+            try {
+                val v = withContext(Dispatchers.IO) { Resolver.resolve(row.item.url, nameHint = row.item.name) }
+                onReady(PlayRequest(v.url, v.referer, row.item.name))
+            } catch (e: Exception) {
+                error("Gagal memutar: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                row.preparing = false
+            }
+        }
+    }
+
+    /** Uri file yang sudah selesai diunduh, supaya diputar dari HP tanpa internet. */
+    private fun localUri(t: Transfer?): String? {
+        if (t == null || t.state != DlState.DONE || t.downloadId < 0) return null
+        return runCatching { dm.getUriForDownloadedFile(t.downloadId)?.toString() }.getOrNull()
     }
 
     // ------------------------------------------------------------ folder
@@ -228,7 +283,7 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         pollJob = viewModelScope.launch {
             while (true) {
                 var active = 0
-                single?.let { if (update(it.transfer)) active++ }
+                single?.transfer?.let { if (update(it)) active++ }
                 rows.forEach { r -> r.transfer?.let { if (update(it)) active++ } }
                 if (active == 0 && !busy) {
                     summarize()
@@ -278,7 +333,7 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun summarize() {
         val all = buildList {
-            single?.let { add(it.transfer) }
+            single?.transfer?.let { add(it) }
             rows.forEach { r -> r.transfer?.let { add(it) } }
         }
         if (all.isEmpty()) return

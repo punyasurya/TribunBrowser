@@ -23,7 +23,7 @@ object Resolver {
     const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
-    data class Video(val url: String, val fileName: String, val referer: String)
+    data class Video(val url: String, val fileName: String, val referer: String, val thumb: String? = null)
 
     private class Page(val url: String, val body: String)
 
@@ -65,17 +65,19 @@ object Resolver {
     fun resolve(input: String, nameHint: String? = null): Video {
         var page = get(input, referer = null)
         var title = nameHint ?: titleOf(page.body)
+        var thumb = findThumb(page)
         val seen = mutableSetOf(page.url)
         repeat(8) {
             findVideo(page.body)?.let { src ->
                 val videoUrl = absolute(page.url, unescape(src))
-                return Video(videoUrl, fileNameFor(title), referer = page.url)
+                return Video(videoUrl, fileNameFor(title), referer = page.url, thumb = thumb ?: findThumb(page))
             }
             val next = nextHop(page, seen) ?: throw IOException("Link video tidak ditemukan di halaman ini")
             seen += next
             page = get(next, referer = page.url)
             seen += page.url
             title = title ?: titleOf(page.body)
+            thumb = thumb ?: findThumb(page)
         }
         throw IOException("Link video tidak ditemukan (rantai halaman terlalu panjang)")
     }
@@ -118,7 +120,7 @@ object Resolver {
             .firstOrNull()
     }
 
-    data class Item(val name: String, val url: String, val isFolder: Boolean)
+    data class Item(val name: String, val url: String, val isFolder: Boolean, val thumb: String? = null)
     data class Folder(val title: String, val url: String, val items: List<Item>)
 
     fun isFolderUrl(url: String) = Regex("""/f/[A-Za-z0-9]+""").containsMatchIn(url)
@@ -149,12 +151,24 @@ object Resolver {
 
     private fun parseItems(page: Page): List<Item> {
         val out = mutableListOf<Item>()
+        // Thumbnail per video: the <img> inside an <a href="/d/xxx"> (thumbnail link of the card).
+        val thumbs = HashMap<String, String>()
+        Regex("""<a[^>]+href\s*=\s*["']((?:https?://[^"'/]+)?/d/[A-Za-z0-9]+)["'][^>]*>(.*?)</a>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).findAll(page.body).forEach {
+            val img = Regex("""<img\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(it.groupValues[2])?.groupValues?.get(1)
+            if (img != null && !img.startsWith("data:")) {
+                runCatching { absolute(page.url, unescape(img)) }.getOrNull()
+                    ?.let { t -> thumbs.putIfAbsent(absolute(page.url, it.groupValues[1]), t) }
+            }
+        }
         // Video cards: <a href="/d/xxx" class="file-name" title="name">name</a>
         Regex("""<a[^>]+href\s*=\s*["']((?:https?://[^"'/]+)?/d/[A-Za-z0-9]+)["'][^>]*>([^<]*)</a>""").findAll(page.body).forEach {
             val tag = it.value
             val name = Regex("""title\s*=\s*["']([^"']+)["']""").find(tag)?.groupValues?.get(1)
                 ?: it.groupValues[2].trim()
-            if (name.isNotBlank()) out += Item(htmlDecode(name), absolute(page.url, it.groupValues[1]), false)
+            val u = absolute(page.url, it.groupValues[1])
+            if (name.isNotBlank() && out.none { o -> o.url == u }) out += Item(htmlDecode(name), u, false, thumbs[u])
         }
         // Fallback: any /d/ link (e.g. thumbnail links with aria-label)
         Regex("""<a[^>]+href\s*=\s*["']((?:https?://[^"'/]+)?/d/[A-Za-z0-9]+)["'][^>]*>""").findAll(page.body).forEach {
@@ -162,7 +176,7 @@ object Resolver {
             if (out.none { o -> o.url == u }) {
                 val name = Regex("""aria-label\s*=\s*["']([^"']+)["']""").find(it.value)?.groupValues?.get(1)
                     ?: u.substringAfterLast('/')
-                out += Item(htmlDecode(name), u, false)
+                out += Item(htmlDecode(name), u, false, thumbs[u])
             }
         }
         // Sub-folders
@@ -181,6 +195,26 @@ object Resolver {
 
     fun safeName(s: String) = s.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").trim().take(80)
         .ifEmpty { "folder" }
+
+    /** Thumbnail of a video page: <img class="thumbnail">, og:image, or the video poster. */
+    private fun findThumb(page: Page): String? {
+        val html = page.body
+        var src: String? = null
+        Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { tag ->
+            if (src == null && Regex("""class\s*=\s*["'][^"']*thumb""", RegexOption.IGNORE_CASE).containsMatchIn(tag.value)) {
+                src = Regex("""\ssrc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(tag.value)?.groupValues?.get(1)
+            }
+        }
+        if (src == null) {
+            src = Regex("""<meta[^>]+property\s*=\s*["']og:image["'][^>]*content\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1)
+        }
+        if (src == null) {
+            src = Regex("""<video[^>]+poster\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+        }
+        val s = src?.takeIf { it.isNotBlank() && !it.startsWith("data:") } ?: return null
+        return runCatching { absolute(page.url, unescape(s)) }.getOrNull()
+    }
 
     private fun findVideo(html: String): String? {
         val patterns = listOf(

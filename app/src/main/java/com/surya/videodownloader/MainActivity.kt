@@ -29,7 +29,11 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AppTheme {
-                DownloaderScreen(vm = vm, onOpenDownloads = ::openDownloads)
+                DownloaderScreen(
+                    vm = vm,
+                    onOpenDownloads = ::openDownloads,
+                    onPlay = { PlayerActivity.start(this, it) },
+                )
             }
         }
         if (savedInstanceState == null) handleIncoming(intent)
