@@ -102,7 +102,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, dp(16))
         })
         urlInput = EditText(this).apply {
-            hint = "https://serverhoss.com/d/xxxx  atau  /f/xxxx"
+            hint = "https://<domain>/d/xxxx  atau  /f/xxxx"
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             isSingleLine = true
         }
@@ -208,11 +208,28 @@ class MainActivity : Activity() {
             toast("Masukkan link yang valid")
             return
         }
-        if (Resolver.isFolderUrl(url)) {
-            folderStack.clear()
-            openFolder(url)
-        } else {
-            startSingle(url)
+        urlInput.setText(url)
+        setBusy(true)
+        openButton.visibility = View.GONE
+        progressBar.visibility = View.VISIBLE
+        progressBar.isIndeterminate = true
+        statusText.text = "Membuka link…"
+        executor.execute {
+            // Decide by page structure; /f/ in the link is only a fallback hint.
+            val kind = try {
+                Resolver.detect(url)
+            } catch (e: Exception) {
+                if (Resolver.isFolderUrl(url)) Resolver.Kind.FOLDER else Resolver.Kind.VIDEO
+            }
+            main.post {
+                setBusy(false)
+                if (kind == Resolver.Kind.FOLDER) {
+                    folderStack.clear()
+                    openFolder(url)
+                } else {
+                    startSingle(url)
+                }
+            }
         }
     }
 

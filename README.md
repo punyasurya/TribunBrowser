@@ -1,9 +1,11 @@
 # Video Downloader (serverhoss)
 
-Aplikasi Android untuk mengunduh video dari link serverhoss.com.
+Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.2).
 
-- **Satu video:** tempel link `https://serverhoss.com/d/…`, lalu tekan **Buka**.
-- **Satu folder:** tempel link `https://serverhoss.com/f/…`, lalu tekan **Buka**. Centang video yang mau diunduh (atau **Pilih semua**), lalu tekan **Download yang dipilih**.
+**Domain mirror juga bisa.** Situs ini sering pindah domain. Aplikasi tidak terikat ke satu domain: semua langkah mengikuti domain dari link yang ditempel (atau domain tujuan redirect). Link tanpa `https://` juga diterima.
+
+- **Satu video:** tempel link `https://<domain>/d/…`, lalu tekan **Buka**.
+- **Satu folder:** tempel link `https://<domain>/f/…`, lalu tekan **Buka**. Centang video yang mau diunduh (atau **Pilih semua**), lalu tekan **Download yang dipilih**.
 - Link juga bisa di-*share* dari browser ke aplikasi ini.
 
 File tersimpan di `Download/` (video tunggal) atau `Download/<nama folder>/` (video dari folder).
@@ -21,6 +23,8 @@ Hasil build: `app/build/outputs/apk/release/app-release.apk`.
 
 ## Cara kerja
 
-`Resolver.kt` menelusuri `/d/<id>` → `/ip129jk?…` → `stream.php?…` sampai menemukan `<source src>` MP4 di CDN.
-CDN menolak permintaan tanpa header `Referer`, jadi download dikirim lewat DownloadManager dengan header `Referer` dan `User-Agent`.
-Halaman folder `/f/<id>` dibaca dari link kartu `/d/…`. Subfolder `/f/…` dan halaman `?page=N` juga ikut dibaca.
+`Resolver.kt` membaca HTML tiap halaman, tanpa nama path atau domain yang di-hardcode:
+halaman video → `src` iframe player (atribut atau variabel JS yang dipasang ke `.src`) → halaman stream (iframe dari variabel JS atau `<link rel="prefetch">`) → `<source src>` / `<video src>` MP4 di CDN.
+Jenis link ditentukan dari isi halaman: halaman folder berisi daftar link `/d/…`, halaman video punya player. `/d/` atau `/f/` di link hanya dipakai sebagai petunjuk cadangan.
+Setiap permintaan mengirim halaman sebelumnya sebagai `Referer`; CDN menolak permintaan tanpa `Referer`, jadi download dikirim lewat DownloadManager dengan header `Referer` dan `User-Agent`.
+Subfolder `/f/…` dan halaman `?page=N` di folder juga ikut dibaca.

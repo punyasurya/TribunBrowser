@@ -8,13 +8,15 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Turns a serverhoss.com share link into the direct MP4 URL.
+ * Turns a share link of the video site into the direct MP4 URL.
  *
- * Chain observed on the site:
- *   /d/<id>            -> page with `var SRC = '/ip129jk?...'`
- *   /ip129jk?...       -> page with `const playerPath = "https://serverhoss.com/stream.php?..."`
- *   /stream.php?...    -> page with `<source src="https://...mp4 cdn...">`
- * The CDN answers 403 without a Referer, so the download must send one.
+ * Nothing here is tied to one domain: the site moves between mirror domains, so every
+ * request is resolved against the URL the user gave (or the origin it redirects to).
+ * The chain is followed by reading the HTML, not by fixed path names:
+ *   video page   -> player iframe (its src, or the JS variable assigned to `.src`)
+ *   player page  -> stream page (iframe src built from a JS variable, or a prefetch link)
+ *   stream page  -> `<source src>` / `<video src>` on the CDN
+ * Each request sends the page that loaded it as Referer; the CDN refuses requests without one.
  */
 object Resolver {
 
@@ -31,33 +33,89 @@ object Resolver {
         }
     }
 
-    private val URL_RE = Regex("""https?://[^\s"'<>]+""")
+    private val URL_RE = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val BARE_URL_RE =
+        Regex("""(?<![\w@/.-])((?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/[^\s"'<>]*)""", RegexOption.IGNORE_CASE)
 
-    fun extractUrl(text: String): String? = URL_RE.find(text)?.value
+    /** Finds a link in shared/pasted text; a link without http(s):// gets https:// added. */
+    fun extractUrl(text: String): String? {
+        URL_RE.find(text)?.let { return it.value }
+        return BARE_URL_RE.find(text.trim())?.let { "https://" + it.groupValues[1] }
+    }
+
+    enum class Kind { VIDEO, FOLDER }
+
+    /**
+     * Decides by page structure whether [url] is a single video or a folder.
+     * A folder lists links to video pages; a video page carries a player.
+     * The /d/ and /f/ path is only used as a hint when the page itself is ambiguous.
+     */
+    fun detect(url: String): Kind {
+        val page = get(url, referer = null)
+        val hasPlayer = findVideo(page.body) != null || nextHop(page, emptySet()) != null
+        val hasVideoLinks = parseItems(page).isNotEmpty()
+        return when {
+            hasVideoLinks && !hasPlayer -> Kind.FOLDER
+            hasPlayer && !hasVideoLinks -> Kind.VIDEO
+            isFolderUrl(page.url) -> Kind.FOLDER
+            else -> Kind.VIDEO
+        }
+    }
 
     fun resolve(input: String, nameHint: String? = null): Video {
         var page = get(input, referer = null)
         var title = nameHint ?: titleOf(page.body)
-
-        // Step 1: share page -> intermediate page
-        Regex("""var\s+SRC\s*=\s*['"]([^'"]+)['"]""").find(page.body)?.let {
-            val next = absolute(page.url, unescape(it.groupValues[1]))
+        val seen = mutableSetOf(page.url)
+        repeat(8) {
+            findVideo(page.body)?.let { src ->
+                val videoUrl = absolute(page.url, unescape(src))
+                return Video(videoUrl, fileNameFor(title), referer = page.url)
+            }
+            val next = nextHop(page, seen) ?: throw IOException("Link video tidak ditemukan di halaman ini")
+            seen += next
             page = get(next, referer = page.url)
+            seen += page.url
             title = title ?: titleOf(page.body)
         }
+        throw IOException("Link video tidak ditemukan (rantai halaman terlalu panjang)")
+    }
 
-        // Step 2: intermediate page -> stream page
-        Regex("""playerPath\s*=\s*['"]([^'"]+)['"]""").find(page.body)?.let {
-            val next = absolute(page.url, unescape(it.groupValues[1]))
-            page = get(next, referer = page.url)
-            title = title ?: titleOf(page.body)
+    private val NOT_A_PAGE = Regex("""\.(?:js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|json)(?:[?#]|$)""", RegexOption.IGNORE_CASE)
+
+    /** Finds the next page of the player chain (iframe, JS-assigned iframe src, prefetch link). */
+    private fun nextHop(page: Page, seen: Set<String>): String? {
+        val html = page.body
+        val candidates = mutableListOf<String>()
+
+        // 1. <iframe src="..."> written directly in the HTML
+        Regex("""<iframe\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE).findAll(html)
+            .forEach { candidates += it.groupValues[1] }
+
+        // 2. iframe src taken from a JS string variable:
+        //    `iframe.src = NAME;`  or  `'<iframe src="' + NAME + '"'`
+        val varNames = mutableListOf<String>()
+        Regex("""\.src\s*=\s*([A-Za-z_$][\w$]*)\s*[;\n]""").findAll(html).forEach { varNames += it.groupValues[1] }
+        Regex("""<iframe[^'"]*?src\s*=\s*["']\s*['"]\s*\+\s*([A-Za-z_$][\w$]*)""", RegexOption.IGNORE_CASE)
+            .findAll(html).forEach { varNames += it.groupValues[1] }
+        for (name in varNames.distinct()) {
+            Regex("""(?:var|let|const)\s+${Regex.escape(name)}\s*=\s*(['"])(.+?)\1""").find(html)
+                ?.let { candidates += it.groupValues[2] }
         }
 
-        // Step 3: find the video source on whatever page we ended on
-        val src = findVideo(page.body)
-            ?: throw IOException("Link video tidak ditemukan di halaman ini")
-        val videoUrl = absolute(page.url, unescape(src))
-        return Video(videoUrl, fileNameFor(title), referer = originOf(page.url) + "/")
+        // 3. <link rel="prefetch" href="..."> pointing at the next page
+        Regex("""<link\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { tag ->
+            if (Regex("""rel\s*=\s*["']?(?:prefetch|preload)""", RegexOption.IGNORE_CASE).containsMatchIn(tag.value)) {
+                Regex("""href\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(tag.value)
+                    ?.let { candidates += it.groupValues[1] }
+            }
+        }
+
+        return candidates.asSequence()
+            .map { unescape(it.trim()) }
+            .filter { it.isNotEmpty() && !it.startsWith("about:") && !it.startsWith("javascript:") && !it.startsWith("data:") }
+            .mapNotNull { runCatching { absolute(page.url, it) }.getOrNull() }
+            .filter { it.startsWith("http") && !NOT_A_PAGE.containsMatchIn(it) && it !in seen }
+            .firstOrNull()
     }
 
     data class Item(val name: String, val url: String, val isFolder: Boolean)
@@ -84,7 +142,7 @@ object Resolver {
                 if (pagesSeen.size < 100 && pagesSeen.add(next)) queue.add(get(next, referer = page.url))
             }
         }
-        val self = Regex("""/f/([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1)
+        val self = Regex("""/f/([A-Za-z0-9]+)""").find(first.url)?.groupValues?.get(1)
         val list = items.values.filterNot { it.isFolder && self != null && it.url.contains("/f/$self") }
         return Folder(title, first.url, list)
     }
@@ -92,14 +150,14 @@ object Resolver {
     private fun parseItems(page: Page): List<Item> {
         val out = mutableListOf<Item>()
         // Video cards: <a href="/d/xxx" class="file-name" title="name">name</a>
-        Regex("""<a[^>]+href\s*=\s*["'](/d/[A-Za-z0-9]+)["'][^>]*>([^<]*)</a>""").findAll(page.body).forEach {
+        Regex("""<a[^>]+href\s*=\s*["']((?:https?://[^"'/]+)?/d/[A-Za-z0-9]+)["'][^>]*>([^<]*)</a>""").findAll(page.body).forEach {
             val tag = it.value
             val name = Regex("""title\s*=\s*["']([^"']+)["']""").find(tag)?.groupValues?.get(1)
                 ?: it.groupValues[2].trim()
             if (name.isNotBlank()) out += Item(htmlDecode(name), absolute(page.url, it.groupValues[1]), false)
         }
         // Fallback: any /d/ link (e.g. thumbnail links with aria-label)
-        Regex("""<a[^>]+href\s*=\s*["'](/d/[A-Za-z0-9]+)["'][^>]*>""").findAll(page.body).forEach {
+        Regex("""<a[^>]+href\s*=\s*["']((?:https?://[^"'/]+)?/d/[A-Za-z0-9]+)["'][^>]*>""").findAll(page.body).forEach {
             val u = absolute(page.url, it.groupValues[1])
             if (out.none { o -> o.url == u }) {
                 val name = Regex("""aria-label\s*=\s*["']([^"']+)["']""").find(it.value)?.groupValues?.get(1)
@@ -108,7 +166,7 @@ object Resolver {
             }
         }
         // Sub-folders
-        Regex("""<a[^>]+href\s*=\s*["'](/f/[A-Za-z0-9]+)["'][^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
+        Regex("""<a[^>]+href\s*=\s*["']((?:https?://[^"'/]+)?/f/[A-Za-z0-9]+)["'][^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
             .findAll(page.body).forEach {
                 val text = it.groupValues[2].replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
                 val name = text.ifEmpty { it.groupValues[1].substringAfterLast('/') }
@@ -185,14 +243,10 @@ object Resolver {
         .replace("\\u0026", "&")
         .replace("&amp;", "&")
         .replace("\\/", "/")
+        .replace("\\u002F", "/").replace("\\u002f", "/")
 
     private fun absolute(base: String, ref: String): String = when {
         ref.startsWith("//") -> URL(base).protocol + ":" + ref
         else -> URL(URL(base), ref).toString()
-    }
-
-    private fun originOf(url: String): String {
-        val u = URL(url)
-        return u.protocol + "://" + u.host + (if (u.port != -1) ":${u.port}" else "")
     }
 }
