@@ -582,6 +582,99 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ------------------------------------------------------------ Koleksi per folder
+
+    /** Folder Koleksi yang sedang dibuka ("" = paling atas), relatif ke storageDir. */
+    var libPath by mutableStateOf("")
+        private set
+
+    /** Item terpilih: "v:<path file>" untuk video, "f:<path folder relatif>" untuk folder. */
+    val libSelection = mutableStateListOf<String>()
+
+    data class LibFolder(val path: String, val name: String, val count: Int, val size: Long)
+
+    /** Subfolder langsung di [libPath], dengan jumlah & ukuran semua video di dalamnya. */
+    val libFolders: List<LibFolder>
+        get() {
+            val prefix = if (libPath.isEmpty()) "" else "$libPath/"
+            val map = LinkedHashMap<String, MutableList<LibraryItem>>()
+            library.forEach { item ->
+                val f = item.folder ?: return@forEach
+                if (!f.startsWith(prefix) || f == libPath) return@forEach
+                val name = f.removePrefix(prefix).substringBefore('/')
+                map.getOrPut(name) { mutableListOf() }.add(item)
+            }
+            return map.entries
+                .map { (name, items) -> LibFolder(prefix + name, name, items.size, items.sumOf { it.size }) }
+                .sortedBy { it.name.lowercase() }
+        }
+
+    /** Video yang langsung berada di [libPath]. */
+    val libVideos: List<LibraryItem>
+        get() = library.filter { (it.folder ?: "") == libPath }
+
+    fun openLibFolder(path: String) {
+        libSelection.clear()
+        libPath = path
+    }
+
+    /** Naik satu folder. Mengembalikan false kalau sudah di paling atas. */
+    fun libUp(): Boolean {
+        if (libPath.isEmpty()) return false
+        libSelection.clear()
+        libPath = libPath.substringBeforeLast('/', "")
+        return true
+    }
+
+    fun toggleLibSelection(key: String) {
+        if (key in libSelection) libSelection.remove(key) else libSelection.add(key)
+    }
+
+    fun selectAllInLibFolder() {
+        val keys = libFolders.map { "f:" + it.path } + libVideos.map { "v:" + it.file.absolutePath }
+        if (keys.all { it in libSelection }) libSelection.clear()
+        else keys.forEach { if (it !in libSelection) libSelection.add(it) }
+    }
+
+    /** Ringkasan pilihan untuk dialog konfirmasi: (jumlah video, total ukuran). */
+    val selectionSummary: Pair<Int, Long>
+        get() {
+            val files = selectedFiles()
+            return files.size to files.sumOf { it.size }
+        }
+
+    private fun selectedFiles(): List<LibraryItem> {
+        val folders = libSelection.filter { it.startsWith("f:") }.map { it.removePrefix("f:") }
+        val videos = libSelection.filter { it.startsWith("v:") }.map { it.removePrefix("v:") }.toSet()
+        return library.filter { item ->
+            item.file.absolutePath in videos ||
+                folders.any { f -> item.folder == f || item.folder?.startsWith("$f/") == true }
+        }
+    }
+
+    fun deleteSelected() {
+        val folders = libSelection.filter { it.startsWith("f:") }.map { File(storageDir, it.removePrefix("f:")) }
+        val files = selectedFiles()
+        libSelection.clear()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                files.forEach { it.file.delete() }
+                folders.forEach { it.deleteRecursively() }
+                // Bersihkan folder yang jadi kosong.
+                storageDir.walkBottomUp()
+                    .filter { it.isDirectory && it != storageDir && it.listFiles()?.isEmpty() == true }
+                    .forEach { it.delete() }
+            }
+            library.removeAll(files.toSet())
+            // Kalau folder yang sedang dibuka sudah kosong, naik ke folder yang masih ada isinya.
+            while (libPath.isNotEmpty() &&
+                library.none { it.folder == libPath || it.folder?.startsWith("$libPath/") == true }
+            ) {
+                libPath = libPath.substringBeforeLast('/', "")
+            }
+        }
+    }
+
     // ------------------------------------------------------------ Cek duplikat
 
     var dupScanning by mutableStateOf(false)

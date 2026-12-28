@@ -5,7 +5,9 @@ import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.shape.CircleShape
@@ -43,6 +45,7 @@ import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.NavigationBar
@@ -98,9 +101,43 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
 
     LaunchedEffect(tab) { if (tab == Tab.LIBRARY) vm.refreshLibrary() }
 
-    BackHandler(enabled = tab == Tab.LIBRARY && vm.dupGroups == null) { tab = Tab.DOWNLOAD }
-    BackHandler(enabled = tab == Tab.LIBRARY && vm.dupGroups != null) { vm.closeDuplicates() }
+    val selecting = tab == Tab.LIBRARY && vm.dupGroups == null && vm.libSelection.isNotEmpty()
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = tab == Tab.LIBRARY) {
+        when {
+            vm.dupGroups != null -> vm.closeDuplicates()
+            vm.libSelection.isNotEmpty() -> vm.libSelection.clear()
+            !vm.libUp() -> tab = Tab.DOWNLOAD
+        }
+    }
     BackHandler(enabled = tab == Tab.DOWNLOAD && vm.backDepth > 0 && !vm.busy) { vm.goBack() }
+
+    if (confirmDelete) {
+        val (count, size) = vm.selectionSummary
+        val folders = vm.libSelection.count { it.startsWith("f:") }
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            icon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
+            title = { Text("Hapus ${vm.libSelection.size} item?") },
+            text = {
+                Text(
+                    buildString {
+                        append("$count video (${mbText(size)})")
+                        if (folders > 0) append(", termasuk $folders folder beserta isinya,")
+                        append(" akan dihapus dari HP. Ini tidak bisa dibatalkan.")
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.deleteSelected()
+                    confirmDelete = false
+                }) { Text("Hapus") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Batal") } },
+        )
+    }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -110,6 +147,8 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                     Text(
                         text = when {
                             tab == Tab.LIBRARY && vm.dupGroups != null -> "Cek duplikat"
+                            selecting -> "${vm.libSelection.size} dipilih"
+                            tab == Tab.LIBRARY && vm.libPath.isNotEmpty() -> vm.libPath.substringAfterLast('/')
                             tab == Tab.LIBRARY -> "Koleksi"
                             folder != null -> folder.title
                             else -> "Video Downloader"
@@ -119,7 +158,14 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                     )
                 },
                 actions = {
-                    if (tab == Tab.LIBRARY && vm.dupGroups == null) {
+                    if (selecting) {
+                        IconButton(onClick = { vm.selectAllInLibFolder() }) {
+                            Icon(Icons.Outlined.SelectAll, contentDescription = "Pilih semua")
+                        }
+                        IconButton(onClick = { confirmDelete = true }) {
+                            Icon(Icons.Outlined.Delete, contentDescription = "Hapus yang dipilih")
+                        }
+                    } else if (tab == Tab.LIBRARY && vm.dupGroups == null) {
                         IconButton(
                             onClick = { vm.checkDuplicates() },
                             enabled = !vm.dupScanning && vm.library.size >= 2,
@@ -129,6 +175,15 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                     }
                 },
                 navigationIcon = {
+                    if (selecting) {
+                        IconButton(onClick = { vm.libSelection.clear() }) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Batal pilih")
+                        }
+                    } else if (tab == Tab.LIBRARY && vm.dupGroups == null && vm.libPath.isNotEmpty()) {
+                        IconButton(onClick = { vm.libUp() }) {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Folder sebelumnya")
+                        }
+                    }
                     if (tab == Tab.LIBRARY && vm.dupGroups != null) {
                         IconButton(onClick = { vm.closeDuplicates() }) {
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Kembali ke Koleksi")
@@ -246,10 +301,11 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
 
 @Composable
 private fun LibraryList(vm: DownloaderViewModel, contentPadding: PaddingValues, onPlay: (PlayRequest) -> Unit) {
-    var toDelete by remember { mutableStateOf<LibraryItem?>(null) }
-    val groups = vm.library.groupBy { it.folder }
+    val folders = vm.libFolders
+    val videos = vm.libVideos
+    val selecting = vm.libSelection.isNotEmpty()
 
-    if (vm.library.isEmpty()) {
+    if (vm.library.isEmpty() && !vm.dupScanning) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -273,89 +329,129 @@ private fun LibraryList(vm: DownloaderViewModel, contentPadding: PaddingValues, 
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-    } else {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = contentPadding,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (vm.dupScanning) {
-                item(key = "dup-scan") {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                        shape = MaterialTheme.shapes.large,
-                    ) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text(
-                                "Memeriksa duplikat… ${(vm.dupProgress * 100).toInt()}%",
-                                style = MaterialTheme.typography.titleSmall,
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            LinearProgressIndicator(progress = { vm.dupProgress }, modifier = Modifier.fillMaxWidth())
-                        }
-                    }
-                }
-            }
-            item(key = "lib-info") {
-                Text(
-                    "${vm.library.size} video · ${mbText(vm.library.sumOf { it.size })} · hanya bisa dibuka di aplikasi ini",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            groups.forEach { (folderName, list) ->
-                item(key = "lib-h-${folderName ?: ""}") {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
-                        Icon(
-                            if (folderName == null) Icons.Outlined.Movie else Icons.Outlined.Folder,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (vm.dupScanning) {
+            item(key = "dup-scan") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    shape = MaterialTheme.shapes.large,
+                ) {
+                    Column(Modifier.padding(16.dp)) {
                         Text(
-                            folderName ?: "Video tunggal",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary,
+                            "Memeriksa duplikat… ${(vm.dupProgress * 100).toInt()}%",
+                            style = MaterialTheme.typography.titleSmall,
                         )
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(progress = { vm.dupProgress }, modifier = Modifier.fillMaxWidth())
                     }
-                }
-                items(list, key = { it.file.absolutePath }) { item ->
-                    LibraryRow(
-                        item = item,
-                        onPlay = { vm.playFile(item, onPlay) },
-                        onDelete = { toDelete = item },
-                    )
                 }
             }
         }
-    }
-
-    toDelete?.let { item ->
-        AlertDialog(
-            onDismissRequest = { toDelete = null },
-            icon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
-            title = { Text("Hapus video?") },
-            text = { Text("\"${item.file.name}\" akan dihapus dari HP. Ini tidak bisa dibatalkan.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    vm.delete(item)
-                    toDelete = null
-                }) { Text("Hapus") }
-            },
-            dismissButton = {
-                TextButton(onClick = { toDelete = null }) { Text("Batal") }
-            },
-        )
+        item(key = "lib-info") {
+            Text(
+                buildString {
+                    if (vm.libPath.isEmpty()) {
+                        append("${vm.library.size} video · ${mbText(vm.library.sumOf { it.size })}")
+                    } else {
+                        append("Koleksi / ${vm.libPath.replace("/", " / ")}")
+                    }
+                    if (!selecting) append(" · tekan lama untuk memilih")
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (folders.isEmpty() && videos.isEmpty()) {
+            item(key = "lib-empty") {
+                Text(
+                    "Folder ini kosong.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 24.dp),
+                )
+            }
+        }
+        items(folders, key = { "lf-" + it.path }) { f ->
+            val key = "f:" + f.path
+            LibraryFolderRow(
+                folder = f,
+                selecting = selecting,
+                selected = key in vm.libSelection,
+                onClick = { if (selecting) vm.toggleLibSelection(key) else vm.openLibFolder(f.path) },
+                onLongClick = { vm.toggleLibSelection(key) },
+            )
+        }
+        items(videos, key = { "lv-" + it.file.absolutePath }) { item ->
+            val key = "v:" + item.file.absolutePath
+            LibraryRow(
+                item = item,
+                selecting = selecting,
+                selected = key in vm.libSelection,
+                onClick = { if (selecting) vm.toggleLibSelection(key) else vm.playFile(item, onPlay) },
+                onLongClick = { vm.toggleLibSelection(key) },
+            )
+        }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun LibraryRow(item: LibraryItem, onPlay: () -> Unit, onDelete: () -> Unit) {
+private fun LibraryFolderRow(
+    folder: DownloaderViewModel.LibFolder,
+    selecting: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val container = if (selected) MaterialTheme.colorScheme.secondaryContainer
+    else MaterialTheme.colorScheme.surfaceContainer
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        colors = CardDefaults.cardColors(containerColor = container),
         shape = MaterialTheme.shapes.large,
-        modifier = Modifier.clickable(onClick = onPlay),
+        modifier = Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick),
+    ) {
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(folder.name, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    "${folder.count} video · ${mbText(folder.size)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (selecting) {
+                Checkbox(checked = selected, onCheckedChange = { onClick() })
+            } else {
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LibraryRow(
+    item: LibraryItem,
+    selecting: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val container = if (selected) MaterialTheme.colorScheme.secondaryContainer
+    else MaterialTheme.colorScheme.surfaceContainer
+    Card(
+        colors = CardDefaults.cardColors(containerColor = container),
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -366,7 +462,7 @@ private fun LibraryRow(item: LibraryItem, onPlay: () -> Unit, onDelete: () -> Un
                 contentAlignment = Alignment.Center,
             ) {
                 LocalThumbnail(item.file, Modifier.fillMaxSize())
-                PlayBadge(size = 36)
+                if (!selecting) PlayBadge(size = 36)
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -382,8 +478,8 @@ private fun LibraryRow(item: LibraryItem, onPlay: () -> Unit, onDelete: () -> Un
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Outlined.Delete, contentDescription = "Hapus")
+            if (selecting) {
+                Checkbox(checked = selected, onCheckedChange = { onClick() })
             }
         }
     }
