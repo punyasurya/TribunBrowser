@@ -42,6 +42,7 @@ class Batch(val title: String) {
     /** true selama isi folder / link video masih dicari. */
     var preparing by mutableStateOf(true)
     var total by mutableIntStateOf(0)
+    var foldersRead by mutableIntStateOf(0)
 
     val done get() = transfers.count { it.state == DlState.DONE }
     val failed get() = transfers.count { it.state == DlState.FAILED }
@@ -326,43 +327,59 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         downloadSelected()
     }
 
-    /**
-     * Download satu subfolder penuh tanpa membukanya, termasuk subfolder di dalamnya.
-     * Video disimpan di Koleksi/<nama folder tempat video itu berada>.
-     */
+    /** Download subfolder [item] penuh tanpa membukanya, disimpan di Koleksi/<folder ini>/<subfolder>/… */
     fun downloadSubfolder(item: Resolver.Item) {
-        val batch = Batch(item.name)
+        val parent = folder?.title?.let { Resolver.safeName(it) }
+        downloadTree(item.url, item.name, parent)
+    }
+
+    /** Download folder yang sedang dibuka beserta SEMUA subfolder di dalamnya. */
+    fun downloadCurrentTree() {
+        val f = folder ?: return
+        downloadTree(f.url, f.title, null)
+    }
+
+    /**
+     * Membaca folder dan subfolder-subfoldernya (maks. 6 tingkat) satu per satu.
+     * Video dari tiap folder langsung masuk antrean begitu folder itu selesai dibaca,
+     * jadi unduhan sudah berjalan sementara folder lain masih dibaca.
+     * Struktur folder ikut disimpan: Koleksi/Induk/Subfolder/video.mp4
+     */
+    private fun downloadTree(url: String, name: String, basePath: String?) {
+        val batch = Batch(name)
         batches.add(0, batch)
-        info("Membaca isi folder ${item.name}…")
+        info("Membaca isi folder $name…")
         ensurePolling()
         viewModelScope.launch {
             resolveLock.withLock {
-                // Kumpulkan semua video (maks. 5 tingkat subfolder).
-                val jobs = ArrayList<Pair<Resolver.Item, String>>()
-                try {
-                    withContext(Dispatchers.IO) {
-                        val seen = HashSet<String>()
-                        fun walk(url: String, depth: Int) {
-                            if (depth > 5 || !seen.add(url)) return
-                            val f = Resolver.listFolder(url)
-                            val sub = Resolver.safeName(f.title)
-                            f.items.filter { !it.isFolder }.forEach { jobs += it to sub }
-                            f.items.filter { it.isFolder }.forEach { walk(it.url, depth + 1) }
-                        }
-                        walk(item.url, 0)
+                val seen = HashSet<String>()
+                var errors = 0
+
+                suspend fun walk(folderUrl: String, path: String?, depth: Int) {
+                    if (depth > 6 || !seen.add(folderUrl)) return
+                    val f = try {
+                        withContext(Dispatchers.IO) { Resolver.listFolder(folderUrl) }
+                    } catch (e: Exception) {
+                        errors++
+                        return
                     }
-                } catch (e: Exception) {
-                    if (jobs.isEmpty()) {
-                        batch.preparing = false
-                        error("Gagal membaca folder ${item.name}: ${e.message ?: e.javaClass.simpleName}")
-                        return@withLock
-                    }
+                    batch.foldersRead++
+                    val here = listOfNotNull(path, Resolver.safeName(f.title)).joinToString("/")
+                    val videos = f.items.filter { !it.isFolder }
+                    val transfers = videos.map { Transfer().also { t -> batch.transfers.add(t) } }
+                    batch.total += videos.size
+                    videos.forEachIndexed { i, v -> resolveAndStart(transfers[i], v, here) }
+                    f.items.filter { it.isFolder }.forEach { walk(it.url, here, depth + 1) }
                 }
-                batch.total = jobs.size
-                val transfers = jobs.map { Transfer().also { t -> batch.transfers.add(t) } }
-                info("${item.name}: ${jobs.size} video masuk antrean.")
-                jobs.forEachIndexed { i, (video, sub) -> resolveAndStart(transfers[i], video, sub) }
+
+                walk(url, basePath, 0)
                 batch.preparing = false
+                when {
+                    batch.total == 0 && errors > 0 -> error("Gagal membaca folder $name.")
+                    batch.total == 0 -> info("Folder $name tidak berisi video.")
+                    errors > 0 -> error("$name: ${batch.total} video masuk antrean, $errors folder gagal dibaca.")
+                    else -> info("$name: ${batch.total} video dari ${batch.foldersRead} folder masuk antrean.")
+                }
             }
             ensurePolling()
         }
@@ -418,6 +435,7 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun enqueue(video: Resolver.Video, subDir: String?): Long {
         storageDir.mkdirs() // folder & .nomedia dibuat saat storageDir pertama dipakai
+        if (subDir != null) File(storageDir, subDir).mkdirs() // DownloadManager tidak selalu membuat folder bertingkat
         val path = if (subDir != null) "$subDir/${video.fileName}" else video.fileName
         @Suppress("DEPRECATION")
         val req = DownloadManager.Request(Uri.parse(video.url))
@@ -522,7 +540,8 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
                         val parent = f.parentFile
                         LibraryItem(
                             file = f,
-                            folder = if (parent == null || parent == storageDir) null else parent.name,
+                            folder = if (parent == null || parent == storageDir) null
+                            else parent.relativeTo(storageDir).path,
                             size = f.length(),
                             modified = f.lastModified(),
                         )

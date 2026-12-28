@@ -217,6 +217,7 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                         onSelectAll = { vm.selectAll(it) },
                         downloadable = selectable.count { it.transfer?.state != DlState.DONE },
                         onDownloadAll = { vm.downloadAllInFolder() },
+                        onDownloadTree = { vm.downloadCurrentTree() },
                     )
                 }
                 items(vm.rows, key = { it.item.url }) { row ->
@@ -580,7 +581,9 @@ private fun BatchCard(b: Batch, onDismiss: () -> Unit, onOpenLibrary: () -> Unit
                     )
                     Text(
                         when {
-                            b.preparing && b.total == 0 -> "Membaca isi folder…"
+                            b.preparing && b.total == 0 -> "Membaca isi folder… (${b.foldersRead} dibaca)"
+                            b.preparing && b.foldersRead > 0 ->
+                                "${b.done} / ${b.total} terdownload · masih membaca folder (${b.foldersRead} dibaca)"
                             else -> "${b.done} / ${b.total} terdownload"
                         },
                         style = MaterialTheme.typography.bodyMedium,
@@ -803,6 +806,7 @@ private fun FolderHeader(
     onSelectAll: (Boolean) -> Unit,
     downloadable: Int,
     onDownloadAll: () -> Unit,
+    onDownloadTree: () -> Unit,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
@@ -820,6 +824,17 @@ private fun FolderHeader(
                             if (folderCount > 0) append(" · $folderCount folder")
                         },
                         style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+            if (folderCount > 0) {
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onDownloadTree, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (videoCount > 0) "Download semua + $folderCount subfolder"
+                        else "Download semua $folderCount subfolder",
                     )
                 }
             }
