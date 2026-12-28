@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.FindReplace
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.outlined.Info
@@ -97,7 +98,8 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
 
     LaunchedEffect(tab) { if (tab == Tab.LIBRARY) vm.refreshLibrary() }
 
-    BackHandler(enabled = tab == Tab.LIBRARY) { tab = Tab.DOWNLOAD }
+    BackHandler(enabled = tab == Tab.LIBRARY && vm.dupGroups == null) { tab = Tab.DOWNLOAD }
+    BackHandler(enabled = tab == Tab.LIBRARY && vm.dupGroups != null) { vm.closeDuplicates() }
     BackHandler(enabled = tab == Tab.DOWNLOAD && vm.backDepth > 0 && !vm.busy) { vm.goBack() }
 
     Scaffold(
@@ -107,6 +109,7 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                 title = {
                     Text(
                         text = when {
+                            tab == Tab.LIBRARY && vm.dupGroups != null -> "Cek duplikat"
                             tab == Tab.LIBRARY -> "Koleksi"
                             folder != null -> folder.title
                             else -> "Video Downloader"
@@ -115,7 +118,22 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 },
+                actions = {
+                    if (tab == Tab.LIBRARY && vm.dupGroups == null) {
+                        IconButton(
+                            onClick = { vm.checkDuplicates() },
+                            enabled = !vm.dupScanning && vm.library.size >= 2,
+                        ) {
+                            Icon(Icons.Outlined.FindReplace, contentDescription = "Cek duplikat")
+                        }
+                    }
+                },
                 navigationIcon = {
+                    if (tab == Tab.LIBRARY && vm.dupGroups != null) {
+                        IconButton(onClick = { vm.closeDuplicates() }) {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Kembali ke Koleksi")
+                        }
+                    }
                     if (tab == Tab.DOWNLOAD && vm.backDepth > 0) {
                         IconButton(onClick = { vm.goBack() }, enabled = !vm.busy) {
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Kembali")
@@ -159,7 +177,9 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
             bottom = padding.calculateBottomPadding() + 96.dp,
         )
         if (tab == Tab.LIBRARY) {
-            LibraryList(vm, contentPadding, onPlay)
+            val groups = vm.dupGroups
+            if (groups != null) DuplicateList(vm, groups, contentPadding, onPlay)
+            else LibraryList(vm, contentPadding, onPlay)
         } else LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding,
@@ -258,6 +278,23 @@ private fun LibraryList(vm: DownloaderViewModel, contentPadding: PaddingValues, 
             contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (vm.dupScanning) {
+                item(key = "dup-scan") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                        shape = MaterialTheme.shapes.large,
+                    ) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text(
+                                "Memeriksa duplikat… ${(vm.dupProgress * 100).toInt()}%",
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(progress = { vm.dupProgress }, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            }
             item(key = "lib-info") {
                 Text(
                     "${vm.library.size} video · ${mbText(vm.library.sumOf { it.size })} · hanya bisa dibuka di aplikasi ini",
@@ -349,6 +386,170 @@ private fun LibraryRow(item: LibraryItem, onPlay: () -> Unit, onDelete: () -> Un
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- Cek duplikat
+
+@Composable
+private fun DuplicateList(
+    vm: DownloaderViewModel,
+    groups: List<DuplicateChecker.Group>,
+    contentPadding: PaddingValues,
+    onPlay: (PlayRequest) -> Unit,
+) {
+    var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+    if (groups.isEmpty()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(contentPadding)
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                Icons.Outlined.CheckCircle,
+                contentDescription = null,
+                modifier = Modifier.size(56.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(16.dp))
+            Text("Tidak ada duplikat", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Tidak ditemukan video yang sama atau mirip di Koleksi.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item(key = "dup-info") {
+            Text(
+                "${groups.size} kelompok kemungkinan duplikat · bisa hemat ${mbText(groups.sumOf { it.savable })}. " +
+                    "Dicek dari isi file, gambar di 3 titik video, durasi, ukuran, dan nama.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        items(groups, key = { g -> g.members.joinToString("|") { it.item.file.absolutePath } }) { g ->
+            DuplicateGroupCard(
+                group = g,
+                onPlay = { info -> vm.playFile(info.item, onPlay) },
+                onDelete = { info ->
+                    confirm = "Hapus \"${info.item.file.name}\"?" to { vm.deleteDuplicate(info) }
+                },
+                onKeepLargest = {
+                    confirm = "Simpan yang terbesar dan hapus ${g.members.size - 1} video lainnya?" to { vm.keepLargest(g) }
+                },
+            )
+        }
+    }
+
+    confirm?.let { (question, action) ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            icon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
+            title = { Text("Hapus duplikat?") },
+            text = { Text("$question Ini tidak bisa dibatalkan.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    action()
+                    confirm = null
+                }) { Text("Hapus") }
+            },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Batal") } },
+        )
+    }
+}
+
+@Composable
+private fun DuplicateGroupCard(
+    group: DuplicateChecker.Group,
+    onPlay: (DuplicateChecker.Info) -> Unit,
+    onDelete: (DuplicateChecker.Info) -> Unit,
+    onKeepLargest: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val (chipBg, chipFg) = when (group.reason) {
+        DuplicateChecker.Reason.IDENTICAL -> colors.errorContainer to colors.onErrorContainer
+        DuplicateChecker.Reason.VISUAL -> colors.tertiaryContainer to colors.onTertiaryContainer
+        DuplicateChecker.Reason.NAME -> colors.secondaryContainer to colors.onSecondaryContainer
+    }
+    ElevatedCard(shape = MaterialTheme.shapes.extraLarge) {
+        Column(Modifier.padding(12.dp)) {
+            Box(
+                Modifier
+                    .clip(MaterialTheme.shapes.small)
+                    .background(chipBg)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(group.reason.label, style = MaterialTheme.typography.labelMedium, color = chipFg)
+            }
+            Spacer(Modifier.height(8.dp))
+            group.members.forEach { info ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .width(112.dp)
+                            .aspectRatio(16f / 9f)
+                            .clip(MaterialTheme.shapes.medium)
+                            .clickable { onPlay(info) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LocalThumbnail(info.item.file, Modifier.fillMaxSize())
+                        PlayBadge(size = 32)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            info.item.file.nameWithoutExtension,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            buildString {
+                                append(info.item.folder ?: "Video tunggal")
+                                append(" · ").append(mbText(info.item.size))
+                                if (info.durationMs > 0) append(" · ").append(duration(info.durationMs))
+                                if (info.height > 0) append(" · ").append("${info.width}×${info.height}")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = { onDelete(info) }) {
+                        Icon(Icons.Outlined.Delete, contentDescription = "Hapus")
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            FilledTonalButton(onClick = onKeepLargest, modifier = Modifier.fillMaxWidth()) {
+                Text("Simpan yang terbesar, hapus ${group.members.size - 1} lainnya")
+            }
+        }
+    }
+}
+
+private fun duration(ms: Long): String {
+    val total = ms / 1000
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val sec = total % 60
+    return if (h > 0) String.format("%d:%02d:%02d", h, m, sec) else String.format("%d:%02d", m, sec)
 }
 
 // ---------------------------------------------------------------- Progres unduhan

@@ -1,6 +1,6 @@
 # Video Downloader (serverhoss)
 
-Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.6).
+Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.7).
 
 Tampilan memakai **Material 3** (Jetpack Compose), termasuk Dynamic Color / Material You di Android 12+ dan mode gelap.
 
@@ -45,4 +45,13 @@ Kalau secret `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD` dan `KEY_ALIAS` diisi di
 Settings → Secrets and variables → Actions, APK ditandatangani dengan keystore itu.
 Kalau belum diisi, APK ditandatangani dengan debug key milik runner. Akibatnya,
 saat update kamu harus menghapus versi lama dulu sebelum memasang versi baru.
+
+## Cek duplikat
+
+Di tab **Koleksi**, tekan ikon cek duplikat di kanan atas. Setiap video dibandingkan dari:
+- **isi file** (MD5 dari 1 MB awal + 1 MB akhir + ukuran), untuk menemukan file yang identik;
+- **gambar** (dHash 64-bit dari frame di 20%, 50% dan 80% durasi), untuk menemukan video yang sama tapi beda resolusi atau di-encode ulang;
+- **durasi**, **resolusi**, **ukuran** dan **nama file** (tanpa akhiran seperti `(1)` atau `-1`).
+
+Hasilnya dikelompokkan sebagai *Pasti sama*, *Sangat mirip*, atau *Nama & durasi sama*. Kamu bisa menghapus per video, atau menyimpan yang terbesar dan menghapus sisanya.
 

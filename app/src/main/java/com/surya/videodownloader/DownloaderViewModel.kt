@@ -563,6 +563,51 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ------------------------------------------------------------ Cek duplikat
+
+    var dupScanning by mutableStateOf(false)
+        private set
+    var dupProgress by mutableStateOf(0f)
+        private set
+    /** null = belum/ tidak sedang menampilkan hasil cek duplikat. */
+    var dupGroups by mutableStateOf<List<DuplicateChecker.Group>?>(null)
+        private set
+
+    fun checkDuplicates() {
+        if (dupScanning) return
+        val items = library.toList()
+        if (items.size < 2) {
+            dupGroups = emptyList()
+            return
+        }
+        dupScanning = true
+        dupProgress = 0f
+        viewModelScope.launch {
+            val groups = withContext(Dispatchers.Default) {
+                DuplicateChecker.scan(items) { done, total -> dupProgress = done.toFloat() / total }
+            }
+            dupGroups = groups
+            dupScanning = false
+        }
+    }
+
+    fun closeDuplicates() {
+        dupGroups = null
+    }
+
+    fun deleteDuplicate(info: DuplicateChecker.Info) {
+        delete(info.item)
+        dupGroups = dupGroups
+            ?.map { g -> g.copy(members = g.members.filter { it !== info }) }
+            ?.filter { it.members.size > 1 }
+    }
+
+    /** Simpan satu (yang terbesar = biasanya kualitas terbaik), hapus sisanya. */
+    fun keepLargest(group: DuplicateChecker.Group) {
+        group.members.sortedByDescending { it.item.size }.drop(1).forEach { delete(it.item) }
+        dupGroups = dupGroups?.filter { it !== group }
+    }
+
     fun playFile(item: LibraryItem, onReady: (PlayRequest) -> Unit) {
         onReady(PlayRequest(Uri.fromFile(item.file).toString(), null, item.file.nameWithoutExtension))
     }
