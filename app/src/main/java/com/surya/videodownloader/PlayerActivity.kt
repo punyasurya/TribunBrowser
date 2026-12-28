@@ -2,9 +2,21 @@ package com.surya.videodownloader
 
 import android.content.Context
 import android.content.Intent
+import android.annotation.SuppressLint
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.annotation.OptIn
@@ -31,6 +43,13 @@ class PlayerActivity : ComponentActivity() {
 
     private var player: ExoPlayer? = null
     private lateinit var playerView: PlayerView
+    private lateinit var badge: TextView
+    private val handler = Handler(Looper.getMainLooper())
+    private val hideBadge = Runnable { if (!speeding) badge.visibility = View.GONE }
+
+    // Tahan layar = putar lebih cepat; lepas = kembali ke kecepatan sebelumnya.
+    private var speeding = false
+    private var speedBefore = 1f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,6 +85,8 @@ class PlayerActivity : ComponentActivity() {
 
         val p = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
+            .setSeekBackIncrementMs(SEEK_MS)
+            .setSeekForwardIncrementMs(SEEK_MS)
             .build()
         p.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
@@ -81,14 +102,101 @@ class PlayerActivity : ComponentActivity() {
         p.playWhenReady = true
         playerView.player = p
         player = p
+        setupGestures()
+    }
+
+    /**
+     * Gestur di atas video (di bawah tombol kontrol, jadi tombolnya tetap bisa ditekan):
+     * - ketuk sekali: tampilkan/sembunyikan kontrol
+     * - ketuk dua kali kiri/kanan: mundur/maju 10 detik
+     * - tahan: putar 2x lebih cepat selama ditahan
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupGestures() {
+        val overlay = playerView.overlayFrameLayout ?: return
+        val dp = resources.displayMetrics.density
+
+        val touch = View(this)
+        overlay.addView(touch, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        badge = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = 100 * dp
+                setColor(0x99000000.toInt())
+            }
+            visibility = View.GONE
+        }
+        overlay.addView(badge, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+        ).apply { topMargin = (32 * dp).toInt() })
+
+        val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (playerView.isControllerFullyVisible) playerView.hideController() else playerView.showController()
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                val p = player ?: return true
+                if (e.x < touch.width / 2f) {
+                    p.seekBack()
+                    flash("⏪  10 detik")
+                } else {
+                    p.seekForward()
+                    flash("10 detik  ⏩")
+                }
+                return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                val p = player ?: return
+                speeding = true
+                speedBefore = p.playbackParameters.speed
+                p.setPlaybackSpeed(FAST_SPEED)
+                if (!p.isPlaying) p.play()
+                playerView.hideController()
+                handler.removeCallbacks(hideBadge)
+                badge.text = "2×  ⏩"
+                badge.visibility = View.VISIBLE
+            }
+        })
+
+        touch.setOnTouchListener { _, ev ->
+            detector.onTouchEvent(ev)
+            if (speeding && (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL)) {
+                speeding = false
+                player?.setPlaybackSpeed(speedBefore)
+                badge.visibility = View.GONE
+            }
+            true
+        }
+    }
+
+    private fun flash(text: String) {
+        badge.text = text
+        badge.visibility = View.VISIBLE
+        handler.removeCallbacks(hideBadge)
+        handler.postDelayed(hideBadge, 700)
     }
 
     override fun onStop() {
         super.onStop()
+        if (speeding) {
+            speeding = false
+            player?.setPlaybackSpeed(speedBefore)
+        }
         player?.pause()
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         playerView.player = null
         player?.release()
         player = null
@@ -96,6 +204,8 @@ class PlayerActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val SEEK_MS = 10_000L
+        private const val FAST_SPEED = 2f
         private const val EXTRA_URI = "uri"
         private const val EXTRA_REFERER = "referer"
         private const val EXTRA_TITLE = "title"

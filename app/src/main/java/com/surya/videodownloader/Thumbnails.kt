@@ -2,6 +2,10 @@ package com.surya.videodownloader
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.media.ThumbnailUtils
+import android.os.Build
+import android.util.Size
 import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,6 +26,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -35,6 +40,30 @@ object Thumbnails {
 
     suspend fun load(url: String, referer: String?): Bitmap? = withContext(Dispatchers.IO) {
         cache.get(url) ?: runCatching { fetch(url, referer) }.getOrNull()?.also { cache.put(url, it) }
+    }
+
+    /** Thumbnail dari file video yang sudah diunduh (frame dari video itu sendiri). */
+    suspend fun loadLocal(file: File): Bitmap? = withContext(Dispatchers.IO) {
+        val key = "file:" + file.absolutePath
+        cache.get(key) ?: runCatching { frameOf(file) }.getOrNull()?.also { cache.put(key, it) }
+    }
+
+    fun cachedLocal(file: File): Bitmap? = cache.get("file:" + file.absolutePath)
+
+    private fun frameOf(file: File): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return ThumbnailUtils.createVideoThumbnail(file, Size(480, 270), null)
+        }
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(file.absolutePath)
+            val frame = r.getFrameAtTime(1_000_000) ?: return null
+            val w = 480
+            val h = (frame.height * w / frame.width.coerceAtLeast(1)).coerceAtLeast(1)
+            return Bitmap.createScaledBitmap(frame, w, h, true)
+        } finally {
+            runCatching { r.release() }
+        }
     }
 
     private fun fetch(url: String, referer: String?): Bitmap? {
@@ -66,6 +95,19 @@ fun Thumbnail(url: String?, referer: String?, modifier: Modifier = Modifier) {
     val bitmap by produceState(initialValue = Thumbnails.cached(url), url) {
         if (url != null && value == null) value = Thumbnails.load(url, referer)
     }
+    ThumbnailBox(bitmap, modifier)
+}
+
+@Composable
+fun LocalThumbnail(file: File, modifier: Modifier = Modifier) {
+    val bitmap by produceState(initialValue = Thumbnails.cachedLocal(file), file.absolutePath) {
+        if (value == null) value = Thumbnails.loadLocal(file)
+    }
+    ThumbnailBox(bitmap, modifier)
+}
+
+@Composable
+private fun ThumbnailBox(bitmap: Bitmap?, modifier: Modifier) {
     Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
         val b = bitmap
         if (b != null) {

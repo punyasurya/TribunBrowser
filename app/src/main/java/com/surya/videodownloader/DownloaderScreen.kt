@@ -35,11 +35,17 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -60,6 +66,12 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -71,14 +83,21 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
+private enum class Tab { DOWNLOAD, LIBRARY }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit, onPlay: (PlayRequest) -> Unit) {
+fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    var tab by rememberSaveable { mutableStateOf(Tab.DOWNLOAD) }
     val folder = vm.folder
     val selectedCount = vm.rows.count { !it.item.isFolder && it.selected && !it.locked }
+    val openLibrary = { tab = Tab.LIBRARY }
 
-    BackHandler(enabled = vm.backDepth > 0 && !vm.busy) { vm.goBack() }
+    LaunchedEffect(tab) { if (tab == Tab.LIBRARY) vm.refreshLibrary() }
+
+    BackHandler(enabled = tab == Tab.LIBRARY) { tab = Tab.DOWNLOAD }
+    BackHandler(enabled = tab == Tab.DOWNLOAD && vm.backDepth > 0 && !vm.busy) { vm.goBack() }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -86,30 +105,43 @@ fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit, onPla
             LargeTopAppBar(
                 title = {
                     Text(
-                        text = folder?.title ?: "Video Downloader",
+                        text = when {
+                            tab == Tab.LIBRARY -> "Koleksi"
+                            folder != null -> folder.title
+                            else -> "Video Downloader"
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 },
                 navigationIcon = {
-                    if (vm.backDepth > 0) {
+                    if (tab == Tab.DOWNLOAD && vm.backDepth > 0) {
                         IconButton(onClick = { vm.goBack() }, enabled = !vm.busy) {
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Kembali")
-                        }
-                    }
-                },
-                actions = {
-                    if (vm.anyFinished) {
-                        IconButton(onClick = onOpenDownloads) {
-                            Icon(Icons.Outlined.FolderOpen, contentDescription = "Buka folder Download")
                         }
                     }
                 },
                 scrollBehavior = scrollBehavior,
             )
         },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = tab == Tab.DOWNLOAD,
+                    onClick = { tab = Tab.DOWNLOAD },
+                    icon = { Icon(Icons.Outlined.Download, contentDescription = null) },
+                    label = { Text("Unduh") },
+                )
+                NavigationBarItem(
+                    selected = tab == Tab.LIBRARY,
+                    onClick = { tab = Tab.LIBRARY },
+                    icon = { Icon(Icons.Outlined.VideoLibrary, contentDescription = null) },
+                    label = { Text("Koleksi") },
+                )
+            }
+        },
         floatingActionButton = {
-            AnimatedVisibility(visible = folder != null && selectedCount > 0) {
+            AnimatedVisibility(visible = tab == Tab.DOWNLOAD && folder != null && selectedCount > 0) {
                 ExtendedFloatingActionButton(
                     onClick = { vm.downloadSelected() },
                     icon = { Icon(Icons.Outlined.Download, contentDescription = null) },
@@ -119,14 +151,17 @@ fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit, onPla
             }
         },
     ) { padding ->
-        LazyColumn(
+        val contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = padding.calculateTopPadding() + 8.dp,
+            bottom = padding.calculateBottomPadding() + 96.dp,
+        )
+        if (tab == Tab.LIBRARY) {
+            LibraryList(vm, contentPadding, onPlay)
+        } else LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = padding.calculateTopPadding() + 8.dp,
-                bottom = padding.calculateBottomPadding() + 96.dp,
-            ),
+            contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "input") { InputCard(vm) }
@@ -139,7 +174,7 @@ fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit, onPla
                         s = s,
                         onPlay = { vm.playSingle(onPlay) },
                         onDownload = { vm.downloadSingle() },
-                        onOpenDownloads = onOpenDownloads,
+                        onOpenLibrary = openLibrary,
                     )
                 }
             }
@@ -173,6 +208,140 @@ fun DownloaderScreen(vm: DownloaderViewModel, onOpenDownloads: () -> Unit, onPla
         }
     }
 }
+
+// ---------------------------------------------------------------- Koleksi
+
+@Composable
+private fun LibraryList(vm: DownloaderViewModel, contentPadding: PaddingValues, onPlay: (PlayRequest) -> Unit) {
+    var toDelete by remember { mutableStateOf<LibraryItem?>(null) }
+    val groups = vm.library.groupBy { it.folder }
+
+    if (vm.library.isEmpty()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(contentPadding)
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                Icons.Outlined.VideoLibrary,
+                contentDescription = null,
+                modifier = Modifier.size(56.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(16.dp))
+            Text("Belum ada video", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Video yang kamu unduh akan muncul di sini. Video ini tidak tampil di Galeri.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    } else {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = contentPadding,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "lib-info") {
+                Text(
+                    "${vm.library.size} video · ${mbText(vm.library.sumOf { it.size })} · hanya bisa dibuka di aplikasi ini",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            groups.forEach { (folderName, list) ->
+                item(key = "lib-h-${folderName ?: ""}") {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+                        Icon(
+                            if (folderName == null) Icons.Outlined.Movie else Icons.Outlined.Folder,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            folderName ?: "Video tunggal",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                items(list, key = { it.file.absolutePath }) { item ->
+                    LibraryRow(
+                        item = item,
+                        onPlay = { vm.playFile(item, onPlay) },
+                        onDelete = { toDelete = item },
+                    )
+                }
+            }
+        }
+    }
+
+    toDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { toDelete = null },
+            icon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
+            title = { Text("Hapus video?") },
+            text = { Text("\"${item.file.name}\" akan dihapus dari HP. Ini tidak bisa dibatalkan.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.delete(item)
+                    toDelete = null
+                }) { Text("Hapus") }
+            },
+            dismissButton = {
+                TextButton(onClick = { toDelete = null }) { Text("Batal") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun LibraryRow(item: LibraryItem, onPlay: () -> Unit, onDelete: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.clickable(onClick = onPlay),
+    ) {
+        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .width(128.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(MaterialTheme.shapes.medium),
+                contentAlignment = Alignment.Center,
+            ) {
+                LocalThumbnail(item.file, Modifier.fillMaxSize())
+                PlayBadge(size = 36)
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    item.file.nameWithoutExtension,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    mbText(item.size),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Outlined.Delete, contentDescription = "Hapus")
+            }
+        }
+    }
+}
+
+private fun mbText(bytes: Long): String =
+    if (bytes >= 1024L * 1024 * 1024) String.format("%.2f GB", bytes / 1073741824.0)
+    else String.format("%.1f MB", bytes / 1048576.0)
 
 @Composable
 private fun InputCard(vm: DownloaderViewModel) {
@@ -259,7 +428,7 @@ private fun SingleCard(
     s: SingleVideo,
     onPlay: () -> Unit,
     onDownload: () -> Unit,
-    onOpenDownloads: () -> Unit,
+    onOpenLibrary: () -> Unit,
 ) {
     val t = s.transfer
     ElevatedCard(shape = MaterialTheme.shapes.extraLarge) {
@@ -302,10 +471,10 @@ private fun SingleCard(
                         Spacer(Modifier.width(8.dp))
                         Text(if (t == null) "Download" else "Coba lagi")
                     }
-                    DlState.DONE -> FilledTonalButton(onClick = onOpenDownloads, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    DlState.DONE -> FilledTonalButton(onClick = onOpenLibrary, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Outlined.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Folder")
+                        Text("Koleksi")
                     }
                     else -> {}
                 }

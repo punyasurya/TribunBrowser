@@ -18,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class DlState { WAITING, RESOLVING, QUEUED, RUNNING, DONE, FAILED }
 
@@ -42,7 +43,24 @@ class FolderRow(val item: Resolver.Item) {
         get() = transfer?.state.let { it != null && it != DlState.FAILED && it != DlState.DONE }
 }
 
+/** Video yang sudah diunduh ke folder khusus aplikasi. */
+data class LibraryItem(val file: File, val folder: String?, val size: Long, val modified: Long)
+
 class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
+
+    /**
+     * Unduhan disimpan di folder khusus aplikasi (Android/data/<paket>/files/Movies).
+     * Galeri dan aplikasi file lain tidak bisa melihatnya; hanya bisa dibuka dari aplikasi ini.
+     * Catatan: folder ini ikut terhapus kalau aplikasi di-uninstall.
+     */
+    val storageDir: File by lazy {
+        val dir = app.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: File(app.filesDir, "Movies")
+        dir.mkdirs()
+        runCatching { File(dir, ".nomedia").createNewFile() }
+        dir
+    }
+
+    val library = mutableStateListOf<LibraryItem>()
 
     var url by mutableStateOf("")
     var busy by mutableStateOf(false)
@@ -142,7 +160,7 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
                 t.downloadId = enqueue(video, null)
                 t.state = DlState.QUEUED
                 s.transfer = t
-                info("Disimpan ke Download/${video.fileName}")
+                info("Mengunduh ke Koleksi: ${video.fileName}")
                 ensurePolling()
             } catch (e: Exception) {
                 error("Gagal memulai download: ${e.message ?: e.javaClass.simpleName}")
@@ -266,15 +284,19 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------ DownloadManager
 
     private fun enqueue(video: Resolver.Video, subDir: String?): Long {
+        storageDir.mkdirs() // folder & .nomedia dibuat saat storageDir pertama dipakai
         val path = if (subDir != null) "$subDir/${video.fileName}" else video.fileName
+        @Suppress("DEPRECATION")
         val req = DownloadManager.Request(Uri.parse(video.url))
             .setTitle(video.fileName)
             .setDescription("Video Downloader")
             .setMimeType("video/mp4")
             .addRequestHeader("User-Agent", Resolver.USER_AGENT)
             .addRequestHeader("Referer", video.referer)
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, path)
+            // Notifikasi hanya selama mengunduh; tidak ada notifikasi "selesai" yang bisa membuka file.
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+            .setVisibleInDownloadsUi(false)
+            .setDestinationInExternalFilesDir(getApplication(), Environment.DIRECTORY_MOVIES, path)
         return dm.enqueue(req)
     }
 
@@ -339,13 +361,71 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         if (all.isEmpty()) return
         val ok = all.count { it.state == DlState.DONE }
         val bad = all.count { it.state == DlState.FAILED }
-        val where = folder?.let { "Download/${Resolver.safeName(it.title)}" } ?: "Download"
-        if (bad > 0) error("Selesai: $ok berhasil, $bad gagal. Tersimpan di $where")
-        else info("Selesai: $ok berhasil. Tersimpan di $where")
+        if (bad > 0) error("Selesai: $ok berhasil, $bad gagal. Lihat di tab Koleksi.")
+        else info("Selesai: $ok berhasil. Lihat di tab Koleksi.")
+        refreshLibrary()
     }
 
     val anyFinished: Boolean
         get() = single?.transfer?.state == DlState.DONE || rows.any { it.transfer?.state == DlState.DONE }
+
+    // ------------------------------------------------------------ Koleksi
+
+    fun refreshLibrary() {
+        viewModelScope.launch {
+            val items = withContext(Dispatchers.IO) {
+                val busyPaths = activeDownloadPaths()
+                storageDir.walkTopDown()
+                    .filter { it.isFile && !it.name.startsWith(".") && it.length() > 0 }
+                    .filter { it.absolutePath !in busyPaths }
+                    .map { f ->
+                        val parent = f.parentFile
+                        LibraryItem(
+                            file = f,
+                            folder = if (parent == null || parent == storageDir) null else parent.name,
+                            size = f.length(),
+                            modified = f.lastModified(),
+                        )
+                    }
+                    .sortedWith(compareBy<LibraryItem>({ it.folder ?: "" }, { it.file.name.lowercase() }))
+                    .toList()
+            }
+            library.clear()
+            library.addAll(items)
+        }
+    }
+
+    /** File yang masih diunduh, supaya belum tampil di Koleksi. */
+    private fun activeDownloadPaths(): Set<String> {
+        val out = HashSet<String>()
+        val q = DownloadManager.Query().setFilterByStatus(
+            DownloadManager.STATUS_RUNNING or DownloadManager.STATUS_PENDING or DownloadManager.STATUS_PAUSED
+        )
+        runCatching {
+            dm.query(q)?.use { c ->
+                val col = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+                while (c.moveToNext()) {
+                    if (col >= 0) c.getString(col)?.let { Uri.parse(it).path }?.let { out += it }
+                }
+            }
+        }
+        return out
+    }
+
+    fun delete(item: LibraryItem) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                item.file.delete()
+                val parent = item.file.parentFile
+                if (parent != null && parent != storageDir && parent.listFiles()?.isEmpty() == true) parent.delete()
+            }
+            library.remove(item)
+        }
+    }
+
+    fun playFile(item: LibraryItem, onReady: (PlayRequest) -> Unit) {
+        onReady(PlayRequest(Uri.fromFile(item.file).toString(), null, item.file.nameWithoutExtension))
+    }
 
     private fun mb(bytes: Long) = String.format("%.1f", bytes / 1048576.0)
 }

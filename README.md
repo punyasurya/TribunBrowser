@@ -1,6 +1,6 @@
 # Video Downloader (serverhoss)
 
-Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.4).
+Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.5).
 
 Tampilan memakai **Material 3** (Jetpack Compose), termasuk Dynamic Color / Material You di Android 12+ dan mode gelap.
 
@@ -11,7 +11,9 @@ Tampilan memakai **Material 3** (Jetpack Compose), termasuk Dynamic Color / Mate
 - Thumbnail tampil di setiap video. Ketuk thumbnail untuk **menonton langsung di aplikasi** (pemutar Media3/ExoPlayer). Video yang sudah diunduh diputar dari file di HP.
 - Link juga bisa di-*share* dari browser ke aplikasi ini.
 
-File tersimpan di `Download/` (video tunggal) atau `Download/<nama folder>/` (video dari folder).
+Video disimpan di folder khusus aplikasi (`Android/data/com.surya.videodownloader/files/Movies`), jadi **tidak tampil di Galeri maupun file explorer**. Video hanya bisa ditonton dan dihapus lewat tab **Koleksi** di aplikasi. Folder ini ikut terhapus kalau aplikasi di-uninstall.
+
+Pemutar: tombol mundur/maju 10 detik, ketuk dua kali di kiri/kanan layar untuk mundur/maju 10 detik, dan tahan layar untuk memutar 2× lebih cepat.
 
 APK siap pasang ada di halaman [Releases](https://github.com/punyasurya/TribunBrowser/releases) (Android 7.0+).
 
