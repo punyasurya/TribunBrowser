@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.VideoLibrary
@@ -168,6 +169,10 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
 
             item(key = "status") { StatusCard(vm) }
 
+            items(vm.batches, key = { "batch-" + System.identityHashCode(it) }) { b ->
+                BatchCard(b, onDismiss = { vm.dismissBatch(b) }, onOpenLibrary = openLibrary)
+            }
+
             vm.single?.let { s ->
                 item(key = "single") {
                     SingleCard(
@@ -190,11 +195,18 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                         allSelected = selectable.isNotEmpty() && selectable.all { it.selected },
                         canSelect = selectable.isNotEmpty() && !vm.busy,
                         onSelectAll = { vm.selectAll(it) },
+                        downloadable = selectable.count { it.transfer?.state != DlState.DONE },
+                        onDownloadAll = { vm.downloadAllInFolder() },
                     )
                 }
                 items(vm.rows, key = { it.item.url }) { row ->
                     if (row.item.isFolder) {
-                        SubfolderRow(row, enabled = !vm.busy) { vm.openSubfolder(row.item) }
+                        SubfolderRow(
+                            row = row,
+                            enabled = !vm.busy,
+                            onOpen = { vm.openSubfolder(row.item) },
+                            onDownload = { vm.downloadSubfolder(row.item) },
+                        )
                     } else {
                         VideoRow(
                             row = row,
@@ -334,6 +346,85 @@ private fun LibraryRow(item: LibraryItem, onPlay: () -> Unit, onDelete: () -> Un
             }
             IconButton(onClick = onDelete) {
                 Icon(Icons.Outlined.Delete, contentDescription = "Hapus")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Progres unduhan
+
+@Composable
+private fun BatchCard(b: Batch, onDismiss: () -> Unit, onOpenLibrary: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val finished = b.finished
+    ElevatedCard(shape = MaterialTheme.shapes.extraLarge) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    when {
+                        !finished -> Icons.Outlined.Download
+                        b.failed > 0 -> Icons.Outlined.ErrorOutline
+                        else -> Icons.Outlined.CheckCircle
+                    },
+                    contentDescription = null,
+                    tint = if (finished && b.failed > 0) colors.error else colors.primary,
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        b.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        when {
+                            b.preparing && b.total == 0 -> "Membaca isi folder…"
+                            else -> "${b.done} / ${b.total} terdownload"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    "${(b.fraction * 100).toInt()}%",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.primary,
+                )
+                if (finished) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Tutup")
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            if (b.preparing && b.total == 0) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(progress = { b.fraction }, modifier = Modifier.fillMaxWidth())
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                buildString {
+                    val running = b.running
+                    val waiting = b.total - b.done - b.failed - running
+                    val parts = mutableListOf<String>()
+                    if (running > 0) parts += "$running berjalan"
+                    if (waiting > 0) parts += "$waiting antre"
+                    if (b.failed > 0) parts += "${b.failed} gagal"
+                    if (b.bytesTotal > 0) parts += "${mbText(b.bytesDone)} / ${mbText(b.bytesTotal)}"
+                    append(parts.joinToString(" · ").ifEmpty { if (finished) "Selesai" else "Menyiapkan…" })
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+            if (finished && b.done > 0) {
+                Spacer(Modifier.height(8.dp))
+                FilledTonalButton(onClick = onOpenLibrary) {
+                    Icon(Icons.Outlined.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Lihat di Koleksi")
+                }
             }
         }
     }
@@ -509,6 +600,8 @@ private fun FolderHeader(
     allSelected: Boolean,
     canSelect: Boolean,
     onSelectAll: (Boolean) -> Unit,
+    downloadable: Int,
+    onDownloadAll: () -> Unit,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
@@ -541,7 +634,12 @@ private fun FolderHeader(
                         .clickable(enabled = canSelect) { onSelectAll(!allSelected) },
                 ) {
                     Checkbox(checked = allSelected, onCheckedChange = { onSelectAll(it) }, enabled = canSelect)
-                    Text("Pilih semua", style = MaterialTheme.typography.labelLarge)
+                    Text("Pilih semua", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                    FilledTonalButton(onClick = onDownloadAll, enabled = downloadable > 0) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Download semua ($downloadable)")
+                    }
                 }
             }
         }
@@ -549,7 +647,7 @@ private fun FolderHeader(
 }
 
 @Composable
-private fun SubfolderRow(row: FolderRow, enabled: Boolean, onOpen: () -> Unit) {
+private fun SubfolderRow(row: FolderRow, enabled: Boolean, onOpen: () -> Unit, onDownload: () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         shape = MaterialTheme.shapes.large,
@@ -559,7 +657,14 @@ private fun SubfolderRow(row: FolderRow, enabled: Boolean, onOpen: () -> Unit) {
             colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
             leadingContent = { Icon(Icons.Outlined.Folder, contentDescription = null) },
             headlineContent = { Text(row.item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-            trailingContent = { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Buka") },
+            trailingContent = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onDownload) {
+                        Icon(Icons.Outlined.Download, contentDescription = "Download seluruh folder")
+                    }
+                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Buka")
+                }
+            },
         )
     }
 }

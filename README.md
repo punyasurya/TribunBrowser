@@ -1,13 +1,14 @@
 # Video Downloader (serverhoss)
 
-Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.5).
+Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.6).
 
 Tampilan memakai **Material 3** (Jetpack Compose), termasuk Dynamic Color / Material You di Android 12+ dan mode gelap.
 
 **Domain mirror juga bisa.** Situs ini sering pindah domain. Aplikasi tidak terikat ke satu domain: semua langkah mengikuti domain dari link yang ditempel (atau domain tujuan redirect). Link tanpa `https://` juga diterima.
 
 - **Satu video:** tempel link `https://<domain>/d/…`, lalu tekan **Buka**.
-- **Satu folder:** tempel link `https://<domain>/f/…`, lalu tekan **Buka**. Centang video yang mau diunduh (atau **Pilih semua**), lalu tekan tombol **Download (n)** di kanan bawah.
+- **Satu folder:** tempel link `https://<domain>/f/…`, lalu tekan **Buka**. Centang video yang mau diunduh (atau **Pilih semua**), lalu tekan tombol **Download (n)** di kanan bawah. Bisa juga tekan **Download semua** untuk seluruh isi folder, atau ikon download di samping subfolder untuk mengunduh subfolder itu (beserta subfolder di dalamnya) tanpa membukanya.
+- **Progres:** setiap folder yang diunduh punya kartu progres: jumlah terdownload / total, persen, yang sedang berjalan, antre, gagal, dan MB. Video yang sudah ada di Koleksi dilewati.
 - Thumbnail tampil di setiap video. Ketuk thumbnail untuk **menonton langsung di aplikasi** (pemutar Media3/ExoPlayer). Video yang sudah diunduh diputar dari file di HP.
 - Link juga bisa di-*share* dari browser ke aplikasi ini.
 

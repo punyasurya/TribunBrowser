@@ -17,6 +17,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -28,6 +30,39 @@ class Transfer {
     var progress by mutableStateOf<Float?>(null) // null = belum tahu ukurannya
     var detail by mutableStateOf("")
     var downloadId by mutableLongStateOf(-1L)
+    var totalBytes by mutableLongStateOf(0L)
+    var doneBytes by mutableLongStateOf(0L)
+    /** Lokasi file di folder aplikasi (untuk diputar setelah selesai). */
+    var file: File? = null
+}
+
+/** Satu kelompok unduhan (satu folder atau beberapa video pilihan) dengan ringkasan progresnya. */
+class Batch(val title: String) {
+    val transfers = mutableStateListOf<Transfer>()
+    /** true selama isi folder / link video masih dicari. */
+    var preparing by mutableStateOf(true)
+    var total by mutableIntStateOf(0)
+
+    val done get() = transfers.count { it.state == DlState.DONE }
+    val failed get() = transfers.count { it.state == DlState.FAILED }
+    val running get() = transfers.count { it.state == DlState.RUNNING || it.state == DlState.QUEUED }
+    val finished get() = !preparing && done + failed >= total
+
+    /** 0..1: video selesai dihitung penuh, yang sedang berjalan dihitung sebagian. */
+    val fraction: Float
+        get() {
+            if (total == 0) return 0f
+            val partial = transfers.sumOf { t ->
+                when (t.state) {
+                    DlState.DONE, DlState.FAILED -> 1.0
+                    DlState.RUNNING, DlState.QUEUED -> (t.progress ?: 0f).toDouble()
+                    else -> 0.0
+                }
+            }
+            return (partial / total).toFloat().coerceIn(0f, 1f)
+        }
+    val bytesDone get() = transfers.sumOf { if (it.state == DlState.DONE) it.totalBytes else it.doneBytes }
+    val bytesTotal get() = transfers.sumOf { it.totalBytes }
 }
 
 class SingleVideo(val video: Resolver.Video, val pageUrl: String) {
@@ -61,6 +96,10 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     val library = mutableStateListOf<LibraryItem>()
+    val batches = mutableStateListOf<Batch>()
+
+    /** Link video dicari satu per satu (satu batch dalam satu waktu) supaya situs tidak dibanjiri permintaan. */
+    private val resolveLock = Mutex()
 
     var url by mutableStateOf("")
     var busy by mutableStateOf(false)
@@ -157,8 +196,7 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
                 val video = if (current == null) s.video
                 else withContext(Dispatchers.IO) { Resolver.resolve(s.pageUrl, nameHint = s.fileName) }
                 val t = Transfer()
-                t.downloadId = enqueue(video, null)
-                t.state = DlState.QUEUED
+                startTransfer(t, video, null)
                 s.transfer = t
                 info("Mengunduh ke Koleksi: ${video.fileName}")
                 ensurePolling()
@@ -200,7 +238,9 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Uri file yang sudah selesai diunduh, supaya diputar dari HP tanpa internet. */
     private fun localUri(t: Transfer?): String? {
-        if (t == null || t.state != DlState.DONE || t.downloadId < 0) return null
+        if (t == null || t.state != DlState.DONE) return null
+        t.file?.takeIf { it.exists() }?.let { return Uri.fromFile(it).toString() }
+        if (t.downloadId < 0) return null
         return runCatching { dm.getUriForDownloadedFile(t.downloadId)?.toString() }.getOrNull()
     }
 
@@ -255,33 +295,126 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
     fun downloadSelected() {
         val f = folder ?: return
         val chosen = rows.filter { !it.item.isFolder && it.selected && !it.locked }
-        if (chosen.isEmpty() || busy) return
-        busy = true
-        chosen.forEach { it.transfer = Transfer() }
-        info("Menyiapkan ${chosen.size} video…")
+        if (chosen.isEmpty()) return
+        val batch = Batch(f.title)
+        batch.total = chosen.size
+        chosen.forEach { row ->
+            val t = Transfer()
+            row.transfer = t
+            row.selected = false
+            batch.transfers.add(t)
+        }
+        batches.add(0, batch)
+        info("Menyiapkan ${chosen.size} video dari ${f.title}…")
         val subDir = Resolver.safeName(f.title)
+        ensurePolling()
         viewModelScope.launch {
-            chosen.forEachIndexed { i, row ->
-                val t = row.transfer ?: return@forEachIndexed
-                t.state = DlState.RESOLVING
-                try {
-                    val video = withContext(Dispatchers.IO) { Resolver.resolve(row.item.url, nameHint = row.item.name) }
-                    t.downloadId = enqueue(video, subDir)
-                    t.state = DlState.QUEUED
-                    ensurePolling()
-                } catch (e: Exception) {
-                    t.state = DlState.FAILED
-                    t.detail = e.message ?: e.javaClass.simpleName
+            resolveLock.withLock {
+                chosen.forEachIndexed { i, row ->
+                    val t = batch.transfers[i]
+                    resolveAndStart(t, row.item, subDir)
                 }
-                row.selected = false
-                info("Link siap ${i + 1}/${chosen.size}. Download berjalan…")
+                batch.preparing = false
             }
-            busy = false
             ensurePolling()
         }
     }
 
+    /** Download semua video di folder yang sedang dibuka. */
+    fun downloadAllInFolder() {
+        rows.forEach { if (!it.item.isFolder && !it.locked && it.transfer?.state != DlState.DONE) it.selected = true }
+        downloadSelected()
+    }
+
+    /**
+     * Download satu subfolder penuh tanpa membukanya, termasuk subfolder di dalamnya.
+     * Video disimpan di Koleksi/<nama folder tempat video itu berada>.
+     */
+    fun downloadSubfolder(item: Resolver.Item) {
+        val batch = Batch(item.name)
+        batches.add(0, batch)
+        info("Membaca isi folder ${item.name}…")
+        ensurePolling()
+        viewModelScope.launch {
+            resolveLock.withLock {
+                // Kumpulkan semua video (maks. 5 tingkat subfolder).
+                val jobs = ArrayList<Pair<Resolver.Item, String>>()
+                try {
+                    withContext(Dispatchers.IO) {
+                        val seen = HashSet<String>()
+                        fun walk(url: String, depth: Int) {
+                            if (depth > 5 || !seen.add(url)) return
+                            val f = Resolver.listFolder(url)
+                            val sub = Resolver.safeName(f.title)
+                            f.items.filter { !it.isFolder }.forEach { jobs += it to sub }
+                            f.items.filter { it.isFolder }.forEach { walk(it.url, depth + 1) }
+                        }
+                        walk(item.url, 0)
+                    }
+                } catch (e: Exception) {
+                    if (jobs.isEmpty()) {
+                        batch.preparing = false
+                        error("Gagal membaca folder ${item.name}: ${e.message ?: e.javaClass.simpleName}")
+                        return@withLock
+                    }
+                }
+                batch.total = jobs.size
+                val transfers = jobs.map { Transfer().also { t -> batch.transfers.add(t) } }
+                info("${item.name}: ${jobs.size} video masuk antrean.")
+                jobs.forEachIndexed { i, (video, sub) -> resolveAndStart(transfers[i], video, sub) }
+                batch.preparing = false
+            }
+            ensurePolling()
+        }
+    }
+
+    private suspend fun resolveAndStart(t: Transfer, item: Resolver.Item, subDir: String?) {
+        // Sudah ada di Koleksi? Tidak perlu diunduh lagi.
+        existing(Resolver.fileNameFor(item.name), subDir)?.let {
+            markExisting(t, it)
+            return
+        }
+        t.state = DlState.RESOLVING
+        try {
+            val video = withContext(Dispatchers.IO) { Resolver.resolve(item.url, nameHint = item.name) }
+            startTransfer(t, video, subDir)
+        } catch (e: Exception) {
+            t.state = DlState.FAILED
+            t.detail = e.message ?: e.javaClass.simpleName
+        }
+    }
+
+    fun dismissBatch(batch: Batch) {
+        batches.remove(batch)
+    }
+
     // ------------------------------------------------------------ DownloadManager
+
+    private fun existing(fileName: String, subDir: String?): File? {
+        val f = if (subDir != null) File(File(storageDir, subDir), fileName) else File(storageDir, fileName)
+        return f.takeIf { it.isFile && it.length() > 0 && it.absolutePath !in activeDownloadPaths() }
+    }
+
+    private fun markExisting(t: Transfer, f: File) {
+        t.file = f
+        t.totalBytes = f.length()
+        t.doneBytes = f.length()
+        t.progress = 1f
+        t.state = DlState.DONE
+        t.detail = "Sudah ada di Koleksi"
+    }
+
+    /** Mulai unduhan (atau tandai selesai kalau file-nya sudah ada di Koleksi). */
+    private fun startTransfer(t: Transfer, video: Resolver.Video, subDir: String?) {
+        existing(video.fileName, subDir)?.let {
+            markExisting(t, it)
+            return
+        }
+        t.downloadId = enqueue(video, subDir)
+        t.file = if (subDir != null) File(File(storageDir, subDir), video.fileName) else File(storageDir, video.fileName)
+        t.state = DlState.QUEUED
+        ensurePolling()
+    }
 
     private fun enqueue(video: Resolver.Video, subDir: String?): Long {
         storageDir.mkdirs() // folder & .nomedia dibuat saat storageDir pertama dipakai
@@ -306,8 +439,11 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
             while (true) {
                 var active = 0
                 single?.transfer?.let { if (update(it)) active++ }
-                rows.forEach { r -> r.transfer?.let { if (update(it)) active++ } }
-                if (active == 0 && !busy) {
+                batches.forEach { b ->
+                    b.transfers.forEach { if (update(it)) active++ }
+                    if (b.preparing) active++
+                }
+                if (active == 0) {
                     summarize()
                     break
                 }
@@ -331,6 +467,10 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
             val done = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
             val total = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
             val reason = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
+            if (total > 0) t.totalBytes = total
+            t.doneBytes = done
+            it.getString(it.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))
+                ?.let { u -> Uri.parse(u).path }?.let { p -> t.file = File(p) }
             return when (status) {
                 DownloadManager.STATUS_SUCCESSFUL -> {
                     t.state = DlState.DONE
@@ -356,7 +496,7 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
     private fun summarize() {
         val all = buildList {
             single?.transfer?.let { add(it) }
-            rows.forEach { r -> r.transfer?.let { add(it) } }
+            batches.forEach { addAll(it.transfers) }
         }
         if (all.isEmpty()) return
         val ok = all.count { it.state == DlState.DONE }
@@ -367,7 +507,7 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     val anyFinished: Boolean
-        get() = single?.transfer?.state == DlState.DONE || rows.any { it.transfer?.state == DlState.DONE }
+        get() = single?.transfer?.state == DlState.DONE || batches.any { it.done > 0 }
 
     // ------------------------------------------------------------ Koleksi
 

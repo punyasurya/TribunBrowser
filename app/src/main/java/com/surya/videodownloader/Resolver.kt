@@ -264,7 +264,7 @@ object Resolver {
         Regex("""<title>([^<]*)</title>""", RegexOption.IGNORE_CASE).find(html)
             ?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
 
-    private fun fileNameFor(title: String?): String {
+    fun fileNameFor(title: String?): String {
         var name = (title ?: "video_${System.currentTimeMillis()}")
             .replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_")
             .trim().take(120)
