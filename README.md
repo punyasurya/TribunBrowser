@@ -1,6 +1,6 @@
 # Video Downloader (serverhoss)
 
-Aplikasi Android untuk mengunduh video dari link serverhoss.com (v1.9).
+Aplikasi Android untuk mengunduh video dari link serverhoss.com (v2.0).
 
 Tampilan memakai **Material 3** (Jetpack Compose), termasuk Dynamic Color / Material You di Android 12+ dan mode gelap.
 
@@ -12,6 +12,10 @@ Tampilan memakai **Material 3** (Jetpack Compose), termasuk Dynamic Color / Mate
 - **Progres:** setiap folder yang diunduh punya kartu progres: jumlah terdownload / total, persen, yang sedang berjalan, antre, gagal, dan MB. Video yang sudah ada di Koleksi dilewati.
 - Thumbnail tampil di setiap video. Ketuk thumbnail untuk **menonton langsung di aplikasi** (pemutar Media3/ExoPlayer). Video yang sudah diunduh diputar dari file di HP.
 - Link juga bisa di-*share* dari browser ke aplikasi ini.
+
+**Download di latar:** download tetap jalan saat HP dikunci atau layar mati (layanan latar dengan satu notifikasi progres). Maksimal 2 video diunduh bersamaan, dan link tiap video baru dicari tepat sebelum diunduh supaya tidak kedaluwarsa. Kalau gagal (jaringan putus, link kedaluwarsa), video dicoba lagi otomatis sampai 2 kali.
+
+**Bookmark:** buka folder atau video lalu ketuk ikon bookmark di kanan atas (atau ikon bookmark di baris subfolder). Semua bookmark ada di tab **Bookmark**.
 
 **Koleksi per folder:** tab Koleksi menampilkan folder dan subfolder seperti file manager. Ketuk folder untuk masuk, tombol kembali untuk naik. Tekan lama video atau folder untuk mulai memilih, lalu pilih beberapa sekaligus (atau ikon pilih semua) dan hapus. Menghapus folder ikut menghapus semua isinya.
 

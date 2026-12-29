@@ -45,6 +45,8 @@ import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -88,7 +90,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-private enum class Tab { DOWNLOAD, LIBRARY }
+private enum class Tab { DOWNLOAD, LIBRARY, BOOKMARKS }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -104,6 +106,7 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
     val selecting = tab == Tab.LIBRARY && vm.dupGroups == null && vm.libSelection.isNotEmpty()
     var confirmDelete by remember { mutableStateOf(false) }
 
+    BackHandler(enabled = tab == Tab.BOOKMARKS) { tab = Tab.DOWNLOAD }
     BackHandler(enabled = tab == Tab.LIBRARY) {
         when {
             vm.dupGroups != null -> vm.closeDuplicates()
@@ -150,6 +153,7 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                             selecting -> "${vm.libSelection.size} dipilih"
                             tab == Tab.LIBRARY && vm.libPath.isNotEmpty() -> vm.libPath.substringAfterLast('/')
                             tab == Tab.LIBRARY -> "Koleksi"
+                            tab == Tab.BOOKMARKS -> "Bookmark"
                             folder != null -> folder.title
                             else -> "Video Downloader"
                         },
@@ -164,6 +168,15 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                         }
                         IconButton(onClick = { confirmDelete = true }) {
                             Icon(Icons.Outlined.Delete, contentDescription = "Hapus yang dipilih")
+                        }
+                    } else if (tab == Tab.DOWNLOAD && (folder != null || vm.single != null)) {
+                        val pageUrl = folder?.url ?: vm.single?.pageUrl
+                        val saved = pageUrl != null && vm.isBookmarked(pageUrl)
+                        IconButton(onClick = { vm.toggleCurrentBookmark() }) {
+                            Icon(
+                                if (saved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                                contentDescription = if (saved) "Hapus bookmark" else "Bookmark",
+                            )
                         }
                     } else if (tab == Tab.LIBRARY && vm.dupGroups == null) {
                         IconButton(
@@ -207,6 +220,12 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                     label = { Text("Unduh") },
                 )
                 NavigationBarItem(
+                    selected = tab == Tab.BOOKMARKS,
+                    onClick = { tab = Tab.BOOKMARKS },
+                    icon = { Icon(Icons.Outlined.BookmarkBorder, contentDescription = null) },
+                    label = { Text("Bookmark") },
+                )
+                NavigationBarItem(
                     selected = tab == Tab.LIBRARY,
                     onClick = { tab = Tab.LIBRARY },
                     icon = { Icon(Icons.Outlined.VideoLibrary, contentDescription = null) },
@@ -231,7 +250,12 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
             top = padding.calculateTopPadding() + 8.dp,
             bottom = padding.calculateBottomPadding() + 96.dp,
         )
-        if (tab == Tab.LIBRARY) {
+        if (tab == Tab.BOOKMARKS) {
+            BookmarkList(vm, contentPadding, onOpen = { b ->
+                vm.openBookmark(b)
+                tab = Tab.DOWNLOAD
+            })
+        } else if (tab == Tab.LIBRARY) {
             val groups = vm.dupGroups
             if (groups != null) DuplicateList(vm, groups, contentPadding, onPlay)
             else LibraryList(vm, contentPadding, onPlay)
@@ -282,6 +306,8 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                             enabled = !vm.busy,
                             onOpen = { vm.openSubfolder(row.item) },
                             onDownload = { vm.downloadSubfolder(row.item) },
+                            bookmarked = vm.isBookmarked(row.item.url),
+                            onBookmark = { vm.toggleItemBookmark(row.item) },
                         )
                     } else {
                         VideoRow(
@@ -290,6 +316,87 @@ fun DownloaderScreen(vm: DownloaderViewModel, onPlay: (PlayRequest) -> Unit) {
                             onToggle = { vm.toggle(row) },
                             onPlay = { vm.play(row, onPlay) },
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Bookmark
+
+@Composable
+private fun BookmarkList(vm: DownloaderViewModel, contentPadding: PaddingValues, onOpen: (Bookmark) -> Unit) {
+    if (vm.bookmarks.isEmpty()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(contentPadding)
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                Icons.Outlined.BookmarkBorder,
+                contentDescription = null,
+                modifier = Modifier.size(56.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(16.dp))
+            Text("Belum ada bookmark", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Buka folder atau video, lalu ketuk ikon bookmark di kanan atas.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        items(vm.bookmarks, key = { "bm-" + it.url }) { b ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier.clickable { onOpen(b) },
+            ) {
+                Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .width(96.dp)
+                            .aspectRatio(16f / 9f)
+                            .clip(MaterialTheme.shapes.medium),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (b.thumb != null) Thumbnail(b.thumb, b.url, Modifier.fillMaxSize())
+                        else Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.secondaryContainer),
+                        )
+                        Icon(
+                            if (b.isFolder) Icons.Outlined.Folder else Icons.Outlined.Movie,
+                            contentDescription = null,
+                            tint = if (b.thumb != null) androidx.compose.ui.graphics.Color.White
+                            else MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(b.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            (if (b.isFolder) "Folder · " else "Video · ") + (android.net.Uri.parse(b.url).host ?: ""),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                    IconButton(onClick = { vm.removeBookmark(b) }) {
+                        Icon(Icons.Filled.Bookmark, contentDescription = "Hapus bookmark", tint = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
@@ -959,7 +1066,14 @@ private fun FolderHeader(
 }
 
 @Composable
-private fun SubfolderRow(row: FolderRow, enabled: Boolean, onOpen: () -> Unit, onDownload: () -> Unit) {
+private fun SubfolderRow(
+    row: FolderRow,
+    enabled: Boolean,
+    onOpen: () -> Unit,
+    onDownload: () -> Unit,
+    bookmarked: Boolean,
+    onBookmark: () -> Unit,
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         shape = MaterialTheme.shapes.large,
@@ -971,10 +1085,15 @@ private fun SubfolderRow(row: FolderRow, enabled: Boolean, onOpen: () -> Unit, o
             headlineContent = { Text(row.item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             trailingContent = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onBookmark) {
+                        Icon(
+                            if (bookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                            contentDescription = if (bookmarked) "Hapus bookmark" else "Bookmark folder",
+                        )
+                    }
                     IconButton(onClick = onDownload) {
                         Icon(Icons.Outlined.Download, contentDescription = "Download seluruh folder")
                     }
-                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Buka")
                 }
             },
         )
@@ -1038,9 +1157,9 @@ private fun VideoRow(row: FolderRow, referer: String, onToggle: () -> Unit, onPl
 @Composable
 private fun TransferProgress(t: Transfer) {
     val label = when (t.state) {
-        DlState.WAITING -> "Menunggu…"
-        DlState.RESOLVING -> "Mencari link…"
-        DlState.QUEUED -> "Antre download…"
+        DlState.WAITING -> t.detail.takeIf { it.isNotEmpty() && it != "Antre" } ?: "Antre…"
+        DlState.RESOLVING -> t.detail.ifEmpty { "Mencari link…" }
+        DlState.QUEUED -> t.detail.ifEmpty { "Antre download…" }
         DlState.RUNNING -> t.detail.ifEmpty { "Mengunduh…" }
         DlState.DONE -> "Selesai · ${t.detail}"
         DlState.FAILED -> "Gagal: ${t.detail}"

@@ -11,10 +11,10 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -34,6 +34,12 @@ class Transfer {
     var doneBytes by mutableLongStateOf(0L)
     /** Lokasi file di folder aplikasi (untuk diputar setelah selesai). */
     var file: File? = null
+
+    // Untuk antrean: halaman video, folder tujuan, link yang sudah ditemukan, dan jumlah percobaan ulang.
+    internal var item: Resolver.Item? = null
+    internal var subDir: String? = null
+    internal var video: Resolver.Video? = null
+    internal var attempts = 0
 }
 
 /** Satu kelompok unduhan (satu folder atau beberapa video pilihan) dengan ringkasan progresnya. */
@@ -82,7 +88,33 @@ class FolderRow(val item: Resolver.Item) {
 /** Video yang sudah diunduh ke folder khusus aplikasi. */
 data class LibraryItem(val file: File, val folder: String?, val size: Long, val modified: Long)
 
-class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
+/**
+ * Mesin unduhan + status layar. Sengaja satu objek untuk seluruh proses (bukan ViewModel biasa),
+ * supaya antrean tetap jalan walau layar dimatikan, aplikasi ditutup dengan tombol back,
+ * atau Activity dibuat ulang. DownloadService menjaga prosesnya tetap hidup selama ada unduhan.
+ */
+class DownloaderViewModel private constructor(private val app: Application) {
+
+    private val viewModelScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T : Application> getApplication(): T = app as T
+
+    /** true selama ada video yang antre, dicari link-nya, atau diunduh. */
+    val hasActiveDownloads: Boolean
+        get() = active.isNotEmpty() || waiting.isNotEmpty() || batches.any { it.preparing }
+
+    companion object {
+        @Volatile private var instance: DownloaderViewModel? = null
+
+        fun get(app: Application): DownloaderViewModel =
+            instance ?: synchronized(this) { instance ?: DownloaderViewModel(app).also { instance = it } }
+
+        /** Unduhan bersamaan. Lebih sedikit = HP lebih adem dan link tidak sempat kedaluwarsa saat antre. */
+        const val MAX_PARALLEL = 2
+        const val MAX_RETRIES = 2
+        const val RETRY_DELAY_MS = 10_000L
+    }
 
     /**
      * Unduhan disimpan di folder khusus aplikasi (Android/data/<paket>/files/Movies).
@@ -121,6 +153,57 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     private var pollJob: Job? = null
+
+    /** Video yang menunggu giliran (link-nya baru dicari saat gilirannya tiba, supaya tidak kedaluwarsa). */
+    private val waiting = ArrayDeque<Transfer>()
+    /** Video yang sedang dicari link-nya atau sedang diunduh DownloadManager. */
+    private val active = ArrayList<Transfer>()
+
+    /** Diatur MainActivity: saat layar mati / aplikasi di latar, progres dicek lebih jarang. */
+    var uiVisible = true
+
+    // ------------------------------------------------------------ bookmark
+
+    private val bookmarkStore = BookmarkStore(app)
+    val bookmarks = mutableStateListOf<Bookmark>().apply { addAll(bookmarkStore.load()) }
+
+    fun isBookmarked(url: String) = bookmarks.any { it.url == url }
+
+    private fun toggleBookmark(b: Bookmark) {
+        val existing = bookmarks.firstOrNull { it.url == b.url }
+        if (existing != null) {
+            bookmarks.remove(existing)
+            info("Bookmark dihapus")
+        } else {
+            bookmarks.add(0, b)
+            info("Disimpan ke Bookmark")
+        }
+        bookmarkStore.save(bookmarks)
+    }
+
+    /** Bookmark untuk folder atau video yang sedang dibuka. */
+    fun toggleCurrentBookmark() {
+        folder?.let { f ->
+            toggleBookmark(Bookmark(f.url, f.title, true, f.items.firstOrNull { it.thumb != null }?.thumb))
+            return
+        }
+        single?.let { s -> toggleBookmark(Bookmark(s.pageUrl, s.video.fileName.substringBeforeLast('.'), false, s.video.thumb)) }
+    }
+
+    fun toggleItemBookmark(item: Resolver.Item) {
+        toggleBookmark(Bookmark(item.url, item.name, item.isFolder, item.thumb))
+    }
+
+    fun removeBookmark(b: Bookmark) {
+        bookmarks.remove(b)
+        bookmarkStore.save(bookmarks)
+    }
+
+    fun openBookmark(b: Bookmark) {
+        if (busy) return
+        url = b.url
+        start()
+    }
     private val dm = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
 
     private fun info(text: String) {
@@ -191,20 +274,12 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         val s = single ?: return
         val current = s.transfer
         if (current != null && current.state != DlState.FAILED) return
-        viewModelScope.launch {
-            try {
-                // Link CDN punya token yang kedaluwarsa; ambil ulang kalau unduhan sebelumnya gagal.
-                val video = if (current == null) s.video
-                else withContext(Dispatchers.IO) { Resolver.resolve(s.pageUrl, nameHint = s.fileName) }
-                val t = Transfer()
-                startTransfer(t, video, null)
-                s.transfer = t
-                info("Mengunduh ke Koleksi: ${video.fileName}")
-                ensurePolling()
-            } catch (e: Exception) {
-                error("Gagal memulai download: ${e.message ?: e.javaClass.simpleName}")
-            }
-        }
+        val t = Transfer()
+        val item = Resolver.Item(s.fileName.substringBeforeLast('.'), s.pageUrl, false, s.video.thumb)
+        // Link CDN punya token yang kedaluwarsa; kalau unduhan sebelumnya gagal, link dicari ulang.
+        queueTransfer(t, item, null, video = if (current == null) s.video else null, first = true)
+        s.transfer = t
+        info("Mengunduh ke Koleksi: ${s.fileName}")
     }
 
     fun playSingle(onReady: (PlayRequest) -> Unit) {
@@ -308,17 +383,9 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         batches.add(0, batch)
         info("Menyiapkan ${chosen.size} video dari ${f.title}…")
         val subDir = Resolver.safeName(f.title)
+        chosen.forEachIndexed { i, row -> queueTransfer(batch.transfers[i], row.item, subDir) }
+        batch.preparing = false
         ensurePolling()
-        viewModelScope.launch {
-            resolveLock.withLock {
-                chosen.forEachIndexed { i, row ->
-                    val t = batch.transfers[i]
-                    resolveAndStart(t, row.item, subDir)
-                }
-                batch.preparing = false
-            }
-            ensurePolling()
-        }
     }
 
     /** Download semua video di folder yang sedang dibuka. */
@@ -368,7 +435,7 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
                     val videos = f.items.filter { !it.isFolder }
                     val transfers = videos.map { Transfer().also { t -> batch.transfers.add(t) } }
                     batch.total += videos.size
-                    videos.forEachIndexed { i, v -> resolveAndStart(transfers[i], v, here) }
+                    videos.forEachIndexed { i, v -> queueTransfer(transfers[i], v, here) }
                     f.items.filter { it.isFolder }.forEach { walk(it.url, here, depth + 1) }
                 }
 
@@ -385,20 +452,69 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun resolveAndStart(t: Transfer, item: Resolver.Item, subDir: String?) {
-        // Sudah ada di Koleksi? Tidak perlu diunduh lagi.
+    /** Masukkan video ke antrean. Yang sudah ada di Koleksi langsung ditandai selesai. */
+    private fun queueTransfer(
+        t: Transfer,
+        item: Resolver.Item,
+        subDir: String?,
+        video: Resolver.Video? = null,
+        first: Boolean = false,
+    ) {
         existing(Resolver.fileNameFor(item.name), subDir)?.let {
             markExisting(t, it)
             return
         }
+        t.item = item
+        t.subDir = subDir
+        t.video = video
+        t.state = DlState.WAITING
+        t.detail = "Antre"
+        if (first) waiting.addFirst(t) else waiting.addLast(t)
+        ensurePolling()
+    }
+
+    /** Cari link video (dengan coba ulang) lalu serahkan ke DownloadManager. */
+    private suspend fun startOne(t: Transfer) {
+        val item = t.item ?: run { active.remove(t); return }
         t.state = DlState.RESOLVING
+        t.detail = "Mencari link video…"
+        var video = t.video
+        t.video = null
+        var tries = 0
+        while (video == null) {
+            try {
+                video = withContext(Dispatchers.IO) { Resolver.resolve(item.url, nameHint = item.name) }
+            } catch (e: Exception) {
+                tries++
+                if (tries > MAX_RETRIES) {
+                    t.state = DlState.FAILED
+                    t.detail = e.message ?: e.javaClass.simpleName
+                    active.remove(t)
+                    return
+                }
+                t.detail = "Gagal mencari link, coba lagi ($tries/$MAX_RETRIES)…"
+                delay(RETRY_DELAY_MS * tries)
+            }
+        }
+        val found: Resolver.Video = video ?: return
+        existing(found.fileName, t.subDir)?.let {
+            markExisting(t, it)
+            active.remove(t)
+            return
+        }
         try {
-            val video = withContext(Dispatchers.IO) { Resolver.resolve(item.url, nameHint = item.name) }
-            startTransfer(t, video, subDir)
+            t.downloadId = enqueue(found, t.subDir)
         } catch (e: Exception) {
             t.state = DlState.FAILED
-            t.detail = e.message ?: e.javaClass.simpleName
+            t.detail = "Gagal memulai: ${e.message ?: e.javaClass.simpleName}"
+            active.remove(t)
+            return
         }
+        val dir = t.subDir
+        t.file = if (dir != null) File(File(storageDir, dir), found.fileName) else File(storageDir, found.fileName)
+        t.state = DlState.QUEUED
+        t.detail = "Menunggu giliran…"
+        knownActivePaths += t.file!!.absolutePath
     }
 
     fun dismissBatch(batch: Batch) {
@@ -409,7 +525,23 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun existing(fileName: String, subDir: String?): File? {
         val f = if (subDir != null) File(File(storageDir, subDir), fileName) else File(storageDir, fileName)
-        return f.takeIf { it.isFile && it.length() > 0 && it.absolutePath !in activeDownloadPaths() }
+        if (!f.isFile || f.length() <= 0) return null
+        return f.takeIf { it.absolutePath !in knownActivePaths && it.absolutePath !in cachedDmPaths() }
+    }
+
+    /** File yang sedang diunduh oleh antrean ini (supaya tidak dianggap "sudah ada"). */
+    private val knownActivePaths = HashSet<String>()
+    private var dmPathsCache: Set<String> = emptySet()
+    private var dmPathsAt = 0L
+
+    /** activeDownloadPaths() menanyai DownloadManager; hasilnya disimpan sebentar supaya tidak dipanggil ratusan kali. */
+    private fun cachedDmPaths(): Set<String> {
+        val now = System.currentTimeMillis()
+        if (now - dmPathsAt > 5_000) {
+            dmPathsCache = activeDownloadPaths()
+            dmPathsAt = now
+        }
+        return dmPathsCache
     }
 
     private fun markExisting(t: Transfer, f: File) {
@@ -419,18 +551,6 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         t.progress = 1f
         t.state = DlState.DONE
         t.detail = "Sudah ada di Koleksi"
-    }
-
-    /** Mulai unduhan (atau tandai selesai kalau file-nya sudah ada di Koleksi). */
-    private fun startTransfer(t: Transfer, video: Resolver.Video, subDir: String?) {
-        existing(video.fileName, subDir)?.let {
-            markExisting(t, it)
-            return
-        }
-        t.downloadId = enqueue(video, subDir)
-        t.file = if (subDir != null) File(File(storageDir, subDir), video.fileName) else File(storageDir, video.fileName)
-        t.state = DlState.QUEUED
-        ensurePolling()
     }
 
     private fun enqueue(video: Resolver.Video, subDir: String?): Long {
@@ -451,64 +571,147 @@ class DownloaderViewModel(app: Application) : AndroidViewModel(app) {
         return dm.enqueue(req)
     }
 
+    /**
+     * Satu putaran pengecekan untuk semua unduhan: perbarui progres (satu query untuk semua),
+     * isi slot kosong dari antrean (maks. [MAX_PARALLEL] bersamaan), dan perbarui notifikasi.
+     * Selama ada yang berjalan, DownloadService menjaga aplikasi tetap hidup walau layar mati.
+     */
     private fun ensurePolling() {
         if (pollJob?.isActive == true) return
+        val app = getApplication<Application>()
+        DownloadService.start(app)
         pollJob = viewModelScope.launch {
+            var lastNote: Pair<String, String>? = null
             while (true) {
-                var active = 0
-                single?.transfer?.let { if (update(it)) active++ }
-                batches.forEach { b ->
-                    b.transfers.forEach { if (update(it)) active++ }
-                    if (b.preparing) active++
+                refreshActive()
+                while (active.size < MAX_PARALLEL && waiting.isNotEmpty()) {
+                    val t = waiting.removeFirst()
+                    active.add(t)
+                    viewModelScope.launch { startOne(t) }
                 }
-                if (active == 0) {
+                val preparing = batches.any { it.preparing }
+                if (active.isEmpty() && waiting.isEmpty() && !preparing) {
+                    knownActivePaths.clear()
                     summarize()
+                    DownloadService.finish(app, message ?: "Download selesai")
                     break
                 }
-                delay(800)
+                val note = notificationText()
+                if (note != lastNote) {
+                    DownloadService.update(app, note.first, note.second)
+                    lastNote = note
+                }
+                delay(if (uiVisible) 1_500 else 4_000)
             }
         }
     }
 
-    /** Refreshes one transfer from DownloadManager. Returns true while it is still running. */
-    private fun update(t: Transfer): Boolean {
-        if (t.downloadId < 0) return t.state == DlState.RESOLVING || t.state == DlState.WAITING
-        if (t.state == DlState.DONE || t.state == DlState.FAILED) return false
-        val c = dm.query(DownloadManager.Query().setFilterById(t.downloadId)) ?: return false
-        c.use {
-            if (!it.moveToFirst()) {
-                t.state = DlState.FAILED
-                t.detail = "Dibatalkan"
-                return false
-            }
-            val status = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-            val done = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-            val total = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-            val reason = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
-            if (total > 0) t.totalBytes = total
-            t.doneBytes = done
-            it.getString(it.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))
-                ?.let { u -> Uri.parse(u).path }?.let { p -> t.file = File(p) }
-            return when (status) {
-                DownloadManager.STATUS_SUCCESSFUL -> {
-                    t.state = DlState.DONE
-                    t.progress = 1f
-                    t.detail = "${mb(total)} MB"
-                    false
-                }
-                DownloadManager.STATUS_FAILED -> {
-                    t.state = DlState.FAILED
-                    t.detail = "Kode $reason"
-                    false
-                }
-                else -> {
-                    t.state = if (status == DownloadManager.STATUS_RUNNING) DlState.RUNNING else DlState.QUEUED
-                    t.progress = if (total > 0) done.toFloat() / total else null
-                    t.detail = if (total > 0) "${mb(done)} / ${mb(total)} MB" else "${mb(done)} MB"
-                    true
-                }
-            }
+    private fun notificationText(): Pair<String, String> {
+        val all = buildList {
+            single?.transfer?.let { add(it) }
+            batches.forEach { addAll(it.transfers) }
         }
+        val done = all.count { it.state == DlState.DONE }
+        val failed = all.count { it.state == DlState.FAILED }
+        val running = all.filter { it.state == DlState.RUNNING }
+        val title = "$done / ${all.size} terdownload" + if (failed > 0) " · $failed gagal" else ""
+        val text = when {
+            running.isNotEmpty() -> running.joinToString(" · ") { (it.item?.name ?: "Video") + " " + it.detail }
+            waiting.isNotEmpty() -> "${waiting.size} video antre"
+            else -> "Menyiapkan…"
+        }
+        return title to text
+    }
+
+    /** Progres semua unduhan yang sedang di DownloadManager, dengan satu query. */
+    private fun refreshActive() {
+        val inDm = active.filter { it.downloadId >= 0 }
+        if (inDm.isEmpty()) return
+        val byId = inDm.associateBy { it.downloadId }
+        val seen = HashSet<Long>()
+        runCatching {
+            dm.query(DownloadManager.Query().setFilterById(*byId.keys.toLongArray()))?.use { c ->
+                val cId = c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID)
+                val cStatus = c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
+                val cDone = c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                val cTotal = c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                val cReason = c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)
+                val cUri = c.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI)
+                while (c.moveToNext()) {
+                    val id = c.getLong(cId)
+                    val t = byId[id] ?: continue
+                    seen += id
+                    val done = c.getLong(cDone)
+                    val total = c.getLong(cTotal)
+                    if (total > 0) t.totalBytes = total
+                    t.doneBytes = done
+                    c.getString(cUri)?.let { u -> Uri.parse(u).path }?.let { p -> t.file = File(p) }
+                    when (c.getInt(cStatus)) {
+                        DownloadManager.STATUS_SUCCESSFUL -> {
+                            t.state = DlState.DONE
+                            t.progress = 1f
+                            t.detail = "${mb(t.totalBytes)} MB"
+                            active.remove(t)
+                        }
+                        DownloadManager.STATUS_FAILED -> handleFailure(t, c.getInt(cReason))
+                        DownloadManager.STATUS_PAUSED -> {
+                            t.state = DlState.QUEUED
+                            t.progress = if (total > 0) done.toFloat() / total else null
+                            t.detail = when (c.getInt(cReason)) {
+                                DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "Menunggu jaringan…"
+                                DownloadManager.PAUSED_WAITING_TO_RETRY -> "Koneksi putus, mencoba lagi…"
+                                DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "Menunggu WiFi…"
+                                else -> "Dijeda"
+                            }
+                        }
+                        else -> {
+                            val running = c.getInt(cStatus) == DownloadManager.STATUS_RUNNING
+                            t.state = if (running) DlState.RUNNING else DlState.QUEUED
+                            t.progress = if (total > 0) done.toFloat() / total else null
+                            t.detail = if (total > 0) "${mb(done)} / ${mb(total)} MB" else "${mb(done)} MB"
+                        }
+                    }
+                }
+            }
+        }.onFailure { return }
+        // Dihapus dari DownloadManager (mis. dibatalkan lewat notifikasi).
+        inDm.filter { it.downloadId !in seen && it in active }.forEach {
+            it.state = DlState.FAILED
+            it.detail = "Dibatalkan"
+            active.remove(it)
+        }
+    }
+
+    /** Unduhan gagal: coba lagi dengan link baru (link CDN bisa kedaluwarsa), kecuali penyebabnya memori penuh. */
+    private fun handleFailure(t: Transfer, reason: Int) {
+        runCatching { dm.remove(t.downloadId) }
+        t.file?.let { knownActivePaths -= it.absolutePath }
+        active.remove(t)
+        val text = failureText(reason)
+        val retryable = t.item != null &&
+            reason != DownloadManager.ERROR_INSUFFICIENT_SPACE &&
+            reason != DownloadManager.ERROR_DEVICE_NOT_FOUND
+        if (retryable && t.attempts < MAX_RETRIES) {
+            t.attempts++
+            t.downloadId = -1
+            t.progress = null
+            t.state = DlState.WAITING
+            t.detail = "Gagal ($text), coba lagi ${t.attempts}/$MAX_RETRIES…"
+            waiting.addFirst(t)
+        } else {
+            t.state = DlState.FAILED
+            t.detail = text
+        }
+    }
+
+    private fun failureText(reason: Int): String = when (reason) {
+        in 400..599 -> "server menolak, kode $reason"
+        DownloadManager.ERROR_INSUFFICIENT_SPACE -> "memori HP penuh"
+        DownloadManager.ERROR_HTTP_DATA_ERROR -> "koneksi terputus"
+        DownloadManager.ERROR_CANNOT_RESUME -> "tidak bisa dilanjutkan"
+        DownloadManager.ERROR_FILE_ERROR -> "gagal menyimpan file"
+        DownloadManager.ERROR_DEVICE_NOT_FOUND -> "penyimpanan tidak ditemukan"
+        else -> "kode $reason"
     }
 
     private fun summarize() {
